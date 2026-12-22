@@ -27,12 +27,13 @@ Run:     python trading_signals.py
 Requires: pip install laminardb pandas rich
 """
 
+from __future__ import annotations
+
 import laminardb
 from laminardb import ChangeEvent
 import time
 import random
-import threading
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 from collections import deque
 
 try:
@@ -478,6 +479,8 @@ def main():
     log(f"  Nodes: {[n.name for n in topo.nodes]}")
     log(f"  Edges: {[(e.from_node, e.to_node) for e in topo.edges]}")
 
+    for subscription in (t1, t2, t3):
+        subscription.cancel()
     db.close()
     log("\n[green][+] Done![/]" if HAS_RICH else "\n[+] Done!")
 

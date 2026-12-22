@@ -81,3 +81,22 @@ class TestExceptionCodeAttribute:
             assert isinstance(exc_info.value.code, int)
         finally:
             conn.close()
+
+    def test_closed_connection_code(self, tmp_path):
+        conn = laminardb.open(str(tmp_path / "test.db"))
+        conn.close()
+        with pytest.raises(laminardb.ConnectionError) as exc_info:
+            conn.query("SELECT 1")
+        assert exc_info.value.code == laminardb.codes.CONNECTION_CLOSED
+
+    def test_closed_writer_code(self, db):
+        writer = db.writer("sensors")
+        writer.close()
+        with pytest.raises(laminardb.IngestionError) as exc_info:
+            writer.insert({"ts": 1, "device": "a", "value": 1.0})
+        assert exc_info.value.code == laminardb.codes.WRITER_CLOSED
+
+    def test_schema_mismatch_code(self, db):
+        with pytest.raises(laminardb.IngestionError) as exc_info:
+            db.insert("sensors", {"ts": 1})
+        assert exc_info.value.code == laminardb.codes.BATCH_SCHEMA_MISMATCH

@@ -1,149 +1,103 @@
-//! `ExecuteResult` class wrapping `laminar_db::api::ExecuteResult`.
-//!
-//! Provides a richer return type for `Connection.execute()` that preserves
-//! DDL info, metadata, and query results while supporting `int()` for
-//! backward compatibility (rows affected).
+//! `ExecuteResult`: the outcome of `Connection.execute()`.
 
 use pyo3::prelude::*;
 
 use crate::query::QueryResult;
+use crate::reader::RunningQuery;
+use crate::topology::PyTopologyMigrationReceipt;
 
-/// The result of a SQL `execute()` call.
-///
-/// Supports `int(result)` for backward-compatible row count access.
-#[pyclass(name = "ExecuteResult")]
+/// The result of a SQL statement. `int(result)` is its row count.
+#[pyclass(name = "ExecuteResult", frozen)]
 pub struct ExecuteResult {
+    /// `"ddl"`, `"rows_affected"`, `"query"`, `"metadata"` or `"topology_migration"`.
+    #[pyo3(get)]
     result_type: &'static str,
+    /// Rows a statement changed or a query returned; 0 for other results.
+    #[pyo3(get)]
     rows_affected: u64,
+    /// The DDL statement type, such as `"CREATE SOURCE"`.
+    #[pyo3(get)]
     ddl_type: Option<String>,
+    #[pyo3(get)]
     ddl_object: Option<String>,
+    /// The migration a DDL script made to a running checkpointed database.
+    #[pyo3(get)]
+    topology_migration: Option<PyTopologyMigrationReceipt>,
     query_result: Option<QueryResult>,
 }
 
-unsafe impl Send for ExecuteResult {}
-unsafe impl Sync for ExecuteResult {}
-
 #[pymethods]
 impl ExecuteResult {
-    /// The type of result: "ddl", "rows_affected", "query", or "metadata".
-    #[getter]
-    fn result_type(&self) -> &str {
-        self.result_type
+    /// The rows of a query or metadata result, otherwise `None`.
+    pub fn to_query_result(&self) -> Option<QueryResult> {
+        self.query_result.clone()
     }
 
-    /// Number of rows affected (DML) or 0 (DDL/query/metadata).
-    #[getter]
-    fn rows_affected(&self) -> u64 {
-        self.rows_affected
-    }
-
-    /// The DDL statement type (e.g. "CREATE SOURCE"), or None.
-    #[getter]
-    fn ddl_type(&self) -> Option<&str> {
-        self.ddl_type.as_deref()
-    }
-
-    /// The DDL object name (e.g. "sensors"), or None.
-    #[getter]
-    fn ddl_object(&self) -> Option<&str> {
-        self.ddl_object.as_deref()
-    }
-
-    /// Convert to a QueryResult if this was a query or metadata result.
-    fn to_query_result(&self) -> Option<QueryResult> {
-        self.query_result
-            .as_ref()
-            .map(|qr| QueryResult::new(qr.batches_ref().to_vec(), qr.schema_ref().clone()))
-    }
-
-    /// Support `int(result)` → rows affected count.
     fn __int__(&self) -> u64 {
         self.rows_affected
     }
 
-    /// Support `bool(result)` → True if rows were affected or DDL succeeded.
+    /// False only for a statement that changed no rows.
     fn __bool__(&self) -> bool {
         self.rows_affected > 0 || self.result_type != "rows_affected"
     }
 
     fn __repr__(&self) -> String {
-        match self.result_type {
-            "ddl" => format!(
-                "ExecuteResult(ddl, {} {})",
-                self.ddl_type.as_deref().unwrap_or("?"),
-                self.ddl_object.as_deref().unwrap_or("?"),
-            ),
-            "rows_affected" => format!("ExecuteResult(rows_affected={})", self.rows_affected),
-            "query" => {
-                if let Some(ref qr) = self.query_result {
-                    format!("ExecuteResult(query, rows={})", qr.row_count())
-                } else {
-                    "ExecuteResult(query)".to_owned()
-                }
+        if let Some(result) = &self.query_result {
+            return format!(
+                "ExecuteResult({}, rows={})",
+                self.result_type,
+                result.num_rows()
+            );
+        }
+        match (&self.ddl_type, &self.ddl_object) {
+            (Some(statement), Some(object)) => format!("ExecuteResult(ddl, {statement} {object})"),
+            _ if self.result_type == "rows_affected" => {
+                format!("ExecuteResult(rows_affected={})", self.rows_affected)
             }
-            "metadata" => {
-                if let Some(ref qr) = self.query_result {
-                    format!("ExecuteResult(metadata, rows={})", qr.row_count())
-                } else {
-                    "ExecuteResult(metadata)".to_owned()
-                }
-            }
-            _ => "ExecuteResult(unknown)".to_owned(),
+            _ => format!("ExecuteResult({})", self.result_type),
         }
     }
 }
 
 impl ExecuteResult {
-    /// Create from the core API's ExecuteResult enum.
-    ///
-    /// Returns `Err` if the query stream produces an error while collecting
-    /// batches (previously this was silently swallowed).
-    pub fn from_core(result: laminar_db::api::ExecuteResult) -> PyResult<Self> {
-        match result {
-            laminar_db::api::ExecuteResult::Ddl(info) => Ok(Self {
-                result_type: "ddl",
-                rows_affected: 0,
+    /// Read a query's rows to the end; every other result converts as it is.
+    pub async fn from_core(result: laminar_db::ExecuteResult) -> PyResult<Self> {
+        use laminar_db::ExecuteResult as Core;
+        let empty = |result_type| Self {
+            result_type,
+            rows_affected: 0,
+            ddl_type: None,
+            ddl_object: None,
+            topology_migration: None,
+            query_result: None,
+        };
+        Ok(match result {
+            Core::Ddl(info) => Self {
                 ddl_type: Some(info.statement_type),
                 ddl_object: Some(info.object_name),
-                query_result: None,
-            }),
-            laminar_db::api::ExecuteResult::RowsAffected(n) => Ok(Self {
-                result_type: "rows_affected",
-                rows_affected: n,
-                ddl_type: None,
-                ddl_object: None,
-                query_result: None,
-            }),
-            laminar_db::api::ExecuteResult::Query(mut stream) => {
-                let schema = stream.schema();
-                let mut batches = Vec::new();
-                loop {
-                    match stream.next() {
-                        Ok(Some(batch)) => batches.push(batch),
-                        Ok(None) => break,
-                        Err(e) => return Err(crate::error::core_error_to_pyerr(e)),
-                    }
+                ..empty("ddl")
+            },
+            Core::RowsAffected(rows) => Self {
+                rows_affected: rows,
+                ..empty("rows_affected")
+            },
+            Core::Query(handle) => {
+                let rows = RunningQuery::new(handle)?.read_all().await?;
+                Self {
+                    rows_affected: rows.num_rows() as u64,
+                    query_result: Some(rows),
+                    ..empty("query")
                 }
-                let qr = QueryResult::new(batches, schema);
-                let row_count = qr.row_count();
-                Ok(Self {
-                    result_type: "query",
-                    rows_affected: row_count as u64,
-                    ddl_type: None,
-                    ddl_object: None,
-                    query_result: Some(qr),
-                })
             }
-            laminar_db::api::ExecuteResult::Metadata(batch) => {
-                let qr = QueryResult::from_batch(batch);
-                Ok(Self {
-                    result_type: "metadata",
-                    rows_affected: 0,
-                    ddl_type: None,
-                    ddl_object: None,
-                    query_result: Some(qr),
-                })
-            }
-        }
+            Core::Metadata(batch) => Self {
+                query_result: Some(QueryResult::from_batch(batch)),
+                ..empty("metadata")
+            },
+            Core::TopologyMigration(receipt) => Self {
+                topology_migration: Some(PyTopologyMigrationReceipt::from_core(*receipt)),
+                ..empty("topology_migration")
+            },
+        })
     }
 }

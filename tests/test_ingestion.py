@@ -137,6 +137,16 @@ class TestIngestionErrors:
         with pytest.raises(TypeError):
             db.insert("sensors", [])
 
+    @pytest.mark.parametrize("separator", ["\n", "\n\n", " "])
+    def test_insert_json_objects(self, db, separator):
+        rows = ['{"ts": 1, "device": "a", "value": 1.5}', '{"value": 2, "ts": 2, "device": null}']
+        assert db.insert_json("sensors", separator.join(rows)) == 2
+
+    def test_text_input_is_split_into_batches(self, db):
+        rows = "".join(f'{{"ts": {ts}, "device": "a", "value": 1.5}}\n' for ts in range(1025))
+        assert db.insert_json("sensors", rows) == 1025
+        assert db.writer("sensors").pending == 2
+
     def test_insert_invalid_json(self, db):
         with pytest.raises(laminardb.IngestionError):
             db.insert_json("sensors", "not valid json")

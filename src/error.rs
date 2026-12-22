@@ -1,23 +1,16 @@
-//! Error hierarchy mapping LaminarDB API errors to Python exceptions.
+//! Python exceptions and the mapping from core errors to them.
 //!
-//! Exception hierarchy:
-//!   LaminarError (base)
-//!   ├── ConnectionError     (codes 100-199)
-//!   ├── SchemaError         (codes 200-299)
-//!   ├── IngestionError      (codes 300-399)
-//!   ├── QueryError          (codes 400-499)
-//!   ├── SubscriptionError   (codes 500-599)
-//!   ├── StreamError         (codes 600-699)
-//!   ├── CheckpointError     (codes 700-799)
-//!   └── ConnectorError      (codes 800-899)
+//! Every exception carries a numeric `.code` from `laminardb.codes`. Checkpoint, connector and
+//! pipeline failures all carry `INTERNAL_ERROR`; the core's own error code tells them apart.
 
+use laminar_core::error_codes;
+use laminar_db::DbError;
+use laminar_db::api::{ApiError, codes};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 
-// ---------------------------------------------------------------------------
-// Python exception classes
-// ---------------------------------------------------------------------------
+use crate::topology::PyTopologyMigrationReceipt;
 
 create_exception!(
     laminardb,
@@ -29,7 +22,7 @@ create_exception!(
     laminardb,
     ConnectionError,
     LaminarError,
-    "Raised when a connection cannot be established or is lost."
+    "Raised when a connection cannot be established or is closed."
 );
 create_exception!(
     laminardb,
@@ -59,7 +52,13 @@ create_exception!(
     laminardb,
     StreamError,
     LaminarError,
-    "Raised when a stream or materialized view operation fails."
+    "Raised when the streaming pipeline fails."
+);
+create_exception!(
+    laminardb,
+    TopologyMigrationNotStartedError,
+    StreamError,
+    "Raised when a topology migration was recorded but its pipeline did not start."
 );
 create_exception!(
     laminardb,
@@ -74,109 +73,202 @@ create_exception!(
     "Raised when a connector operation fails."
 );
 
-// ---------------------------------------------------------------------------
-// Core error → Python exception mapping
-// ---------------------------------------------------------------------------
+type NewException = fn(String) -> PyErr;
 
-/// Map a `laminar_db::api::ApiError` to the appropriate Python exception.
-///
-/// The resulting exception carries a `.code` integer attribute matching
-/// the error codes in `laminardb.codes`.
-pub fn core_error_to_pyerr(err: laminar_db::api::ApiError) -> PyErr {
-    use laminar_db::api::codes;
-    let code = err.code();
-    let detail = err.message();
-    let msg = format!("{} ({}): {}", error_code_name(code), code, detail);
-    let py_err = match code {
-        codes::CONNECTION_FAILED | codes::CONNECTION_CLOSED | codes::CONNECTION_IN_USE => {
-            ConnectionError::new_err(msg)
-        }
-        codes::TABLE_NOT_FOUND
-        | codes::TABLE_EXISTS
-        | codes::SCHEMA_MISMATCH
-        | codes::INVALID_SCHEMA => SchemaError::new_err(msg),
-        codes::INGESTION_FAILED | codes::WRITER_CLOSED | codes::BATCH_SCHEMA_MISMATCH => {
-            IngestionError::new_err(msg)
-        }
-        codes::QUERY_FAILED | codes::SQL_PARSE_ERROR | codes::QUERY_CANCELLED => {
-            QueryError::new_err(msg)
-        }
-        codes::SUBSCRIPTION_FAILED | codes::SUBSCRIPTION_CLOSED | codes::SUBSCRIPTION_TIMEOUT => {
-            SubscriptionError::new_err(msg)
-        }
-        codes::INTERNAL_ERROR if detail.contains("Checkpoint error:") => {
-            CheckpointError::new_err(msg)
-        }
-        codes::INTERNAL_ERROR if detail.contains("Connector error:") => {
-            ConnectorError::new_err(msg)
-        }
-        codes::INTERNAL_ERROR if detail.contains("Pipeline error:") => StreamError::new_err(msg),
-        600..=699 => StreamError::new_err(msg),
-        700..=799 => CheckpointError::new_err(msg),
-        800..=899 => ConnectorError::new_err(msg),
-        _ => LaminarError::new_err(msg),
-    };
-    // Attach the numeric error code to the exception instance
-    let _ = Python::try_attach(|py| {
-        let val = py_err.value(py);
-        let _ = val.setattr("code", code);
-    });
-    py_err
-}
-
-/// Return a human-readable name for an error code.
-fn error_code_name(code: i32) -> &'static str {
-    use laminar_db::api::codes;
-    match code {
-        codes::CONNECTION_FAILED => "Connection failed",
-        codes::CONNECTION_CLOSED => "Connection closed",
-        codes::CONNECTION_IN_USE => "Connection in use",
-        codes::TABLE_NOT_FOUND => "Table not found",
-        codes::TABLE_EXISTS => "Table exists",
-        codes::SCHEMA_MISMATCH => "Schema mismatch",
-        codes::INVALID_SCHEMA => "Invalid schema",
-        codes::INGESTION_FAILED => "Ingestion failed",
-        codes::WRITER_CLOSED => "Writer closed",
-        codes::BATCH_SCHEMA_MISMATCH => "Batch schema mismatch",
-        codes::QUERY_FAILED => "Query failed",
-        codes::SQL_PARSE_ERROR => "SQL parse error",
-        codes::QUERY_CANCELLED => "Query cancelled",
-        codes::SUBSCRIPTION_FAILED => "Subscription failed",
-        codes::SUBSCRIPTION_CLOSED => "Subscription closed",
-        codes::SUBSCRIPTION_TIMEOUT => "Subscription timeout",
-        codes::INTERNAL_ERROR => "Internal error",
-        codes::SHUTDOWN => "Shutdown",
-        600..=699 => "Stream error",
-        700..=799 => "Checkpoint error",
-        800..=899 => "Connector error",
-        _ => "Unknown error",
-    }
-}
-
-/// Convenience trait to convert `Result<T, laminar_db::api::ApiError>` to `PyResult<T>`.
+/// Converts a core result to a `PyResult`.
 pub trait IntoPyResult<T> {
     fn into_pyresult(self) -> PyResult<T>;
 }
 
-impl<T> IntoPyResult<T> for Result<T, laminar_db::api::ApiError> {
+impl<T> IntoPyResult<T> for Result<T, ApiError> {
     fn into_pyresult(self) -> PyResult<T> {
-        self.map_err(core_error_to_pyerr)
+        self.map_err(|error| api_error(&error))
     }
 }
 
-/// Register exception classes into the Python module.
-pub fn register_exceptions(parent: &Bound<'_, PyModule>) -> PyResult<()> {
-    parent.add("LaminarError", parent.py().get_type::<LaminarError>())?;
-    parent.add("ConnectionError", parent.py().get_type::<ConnectionError>())?;
-    parent.add("QueryError", parent.py().get_type::<QueryError>())?;
-    parent.add("IngestionError", parent.py().get_type::<IngestionError>())?;
-    parent.add("SchemaError", parent.py().get_type::<SchemaError>())?;
-    parent.add(
-        "SubscriptionError",
-        parent.py().get_type::<SubscriptionError>(),
+impl<T> IntoPyResult<T> for Result<T, DbError> {
+    fn into_pyresult(self) -> PyResult<T> {
+        self.map_err(db_error)
+    }
+}
+
+pub fn connection_closed() -> PyErr {
+    api_error(&ApiError::Connection {
+        code: codes::CONNECTION_CLOSED,
+        message: "Connection is closed".into(),
+    })
+}
+
+pub fn writer_closed() -> PyErr {
+    api_error(&ApiError::Ingestion {
+        code: codes::WRITER_CLOSED,
+        message: "Writer is closed".into(),
+    })
+}
+
+pub fn batch_schema_mismatch(message: String) -> PyErr {
+    api_error(&ApiError::Ingestion {
+        code: codes::BATCH_SCHEMA_MISMATCH,
+        message,
+    })
+}
+
+pub fn invalid_schema(message: String) -> PyErr {
+    api_error(&ApiError::Schema {
+        code: codes::INVALID_SCHEMA,
+        message,
+    })
+}
+
+pub fn ingestion_error(message: impl Into<String>) -> PyErr {
+    api_error(&ApiError::ingestion(message))
+}
+
+pub fn query_error(message: impl Into<String>) -> PyErr {
+    api_error(&ApiError::query(message))
+}
+
+pub fn checkpoint_error(message: String) -> PyErr {
+    db_error(DbError::Checkpoint(message))
+}
+
+fn api_error(error: &ApiError) -> PyErr {
+    let new_exception: NewException = match error {
+        ApiError::Connection { .. } => ConnectionError::new_err,
+        ApiError::Schema { .. } => SchemaError::new_err,
+        ApiError::Ingestion { .. } => IngestionError::new_err,
+        ApiError::Query { .. } => QueryError::new_err,
+        ApiError::Subscription { .. } => SubscriptionError::new_err,
+        ApiError::Internal { .. } => LaminarError::new_err,
+    };
+    exception(new_exception, error)
+}
+
+fn db_error(error: DbError) -> PyErr {
+    match &error {
+        DbError::SubscriptionReplayPruned { .. }
+        | DbError::SubscriptionEpochNotCommitted { .. }
+        | DbError::SubscriptionSequencePruned { .. }
+        | DbError::SubscriptionSequenceNotPublished { .. } => {
+            return api_error(&ApiError::subscription(error.to_string()));
+        }
+        DbError::CommittedRead(_) => return query_error(error.to_string()),
+        DbError::TopologyMigrationNotStarted { receipt, .. } => {
+            let receipt = PyTopologyMigrationReceipt::from_core((**receipt).clone());
+            let exception = exception(TopologyMigrationNotStartedError::new_err, &error.into());
+            set_attribute(&exception, "receipt", receipt);
+            return exception;
+        }
+        _ => {}
+    }
+    let new_exception: NewException = match error.code() {
+        error_codes::CHECKPOINT_FAILED => CheckpointError::new_err,
+        error_codes::CONNECTOR_CONNECTION_FAILED => ConnectorError::new_err,
+        error_codes::PIPELINE_ERROR | error_codes::MANAGED_STATE_BUDGET_EXCEEDED => {
+            StreamError::new_err
+        }
+        _ => return api_error(&error.into()),
+    };
+    exception(new_exception, &error.into())
+}
+
+fn exception(new_exception: NewException, error: &ApiError) -> PyErr {
+    let code = error.code();
+    let title = CODES
+        .iter()
+        .find(|(_, known, _)| *known == code)
+        .map_or("Unknown error", |(_, _, title)| *title);
+    let exception = new_exception(format!("{title} ({code}): {}", error.message()));
+    set_attribute(&exception, "code", code);
+    exception
+}
+
+/// Fails only while the interpreter shuts down, when nothing can read the attribute.
+fn set_attribute<T>(exception: &PyErr, name: &str, value: T)
+where
+    T: for<'py> IntoPyObject<'py>,
+{
+    let _ = Python::try_attach(|py| exception.value(py).setattr(name, value));
+}
+
+/// Each error code: its name in `laminardb.codes`, its value and its title in messages.
+const CODES: &[(&str, i32, &str)] = &[
+    (
+        "CONNECTION_FAILED",
+        codes::CONNECTION_FAILED,
+        "Connection failed",
+    ),
+    (
+        "CONNECTION_CLOSED",
+        codes::CONNECTION_CLOSED,
+        "Connection closed",
+    ),
+    (
+        "CONNECTION_IN_USE",
+        codes::CONNECTION_IN_USE,
+        "Connection in use",
+    ),
+    ("TABLE_NOT_FOUND", codes::TABLE_NOT_FOUND, "Table not found"),
+    ("TABLE_EXISTS", codes::TABLE_EXISTS, "Table exists"),
+    ("SCHEMA_MISMATCH", codes::SCHEMA_MISMATCH, "Schema mismatch"),
+    ("INVALID_SCHEMA", codes::INVALID_SCHEMA, "Invalid schema"),
+    (
+        "INGESTION_FAILED",
+        codes::INGESTION_FAILED,
+        "Ingestion failed",
+    ),
+    ("WRITER_CLOSED", codes::WRITER_CLOSED, "Writer closed"),
+    (
+        "BATCH_SCHEMA_MISMATCH",
+        codes::BATCH_SCHEMA_MISMATCH,
+        "Batch schema mismatch",
+    ),
+    ("QUERY_FAILED", codes::QUERY_FAILED, "Query failed"),
+    ("SQL_PARSE_ERROR", codes::SQL_PARSE_ERROR, "SQL parse error"),
+    ("QUERY_CANCELLED", codes::QUERY_CANCELLED, "Query cancelled"),
+    (
+        "SUBSCRIPTION_FAILED",
+        codes::SUBSCRIPTION_FAILED,
+        "Subscription failed",
+    ),
+    (
+        "SUBSCRIPTION_CLOSED",
+        codes::SUBSCRIPTION_CLOSED,
+        "Subscription closed",
+    ),
+    (
+        "SUBSCRIPTION_TIMEOUT",
+        codes::SUBSCRIPTION_TIMEOUT,
+        "Subscription timeout",
+    ),
+    ("INTERNAL_ERROR", codes::INTERNAL_ERROR, "Internal error"),
+    ("SHUTDOWN", codes::SHUTDOWN, "Shutdown"),
+];
+
+/// Add the exception classes to the module.
+pub fn register_exceptions(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = module.py();
+    module.add("LaminarError", py.get_type::<LaminarError>())?;
+    module.add("ConnectionError", py.get_type::<ConnectionError>())?;
+    module.add("QueryError", py.get_type::<QueryError>())?;
+    module.add("IngestionError", py.get_type::<IngestionError>())?;
+    module.add("SchemaError", py.get_type::<SchemaError>())?;
+    module.add("SubscriptionError", py.get_type::<SubscriptionError>())?;
+    module.add("StreamError", py.get_type::<StreamError>())?;
+    module.add(
+        "TopologyMigrationNotStartedError",
+        py.get_type::<TopologyMigrationNotStartedError>(),
     )?;
-    parent.add("StreamError", parent.py().get_type::<StreamError>())?;
-    parent.add("CheckpointError", parent.py().get_type::<CheckpointError>())?;
-    parent.add("ConnectorError", parent.py().get_type::<ConnectorError>())?;
+    module.add("CheckpointError", py.get_type::<CheckpointError>())?;
+    module.add("ConnectorError", py.get_type::<ConnectorError>())?;
     Ok(())
+}
+
+/// Add the `codes` submodule.
+pub fn register_codes(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let submodule = PyModule::new(module.py(), "codes")?;
+    for (name, code, _) in CODES {
+        submodule.add(*name, code)?;
+    }
+    module.add_submodule(&submodule)
 }

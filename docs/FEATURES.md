@@ -1,6 +1,6 @@
 # Feature Index
 
-Comprehensive tracker of every binding capability. **76 Done, 4 Planned**.
+Every binding capability and the test that covers it.
 
 ## Connection & Lifecycle
 
@@ -59,8 +59,7 @@ Comprehensive tracker of every binding capability. **76 Done, 4 Planned**.
 | Insert JSON string | Done | `conversion.rs` | `insert_json(table, json)` | `test_ingestion.py` |
 | Insert CSV string | Done | `conversion.rs` | `insert_csv(table, csv)` | `test_ingestion.py` |
 | Arrow PyCapsule input | Done | `conversion.rs` | `__arrow_c_stream__` | `test_ingestion.py` |
-| Streaming writer | Done | `writer.rs` | `writer(table)` | `test_writer.py` |
-| Writer batch buffering | Done | `writer.rs` | auto-flush on context exit | `test_writer.py` |
+| Streaming writer | Done | `writer.rs` | `writer(table)` | `test_ingestion.py` |
 | `watermark(timestamp)` | Done | `writer.rs` | `writer.watermark(ts)` | `test_ingestion.py` |
 | `current_watermark` | Done | `writer.rs` | `writer.current_watermark` | `test_ingestion.py` |
 
@@ -70,6 +69,8 @@ Comprehensive tracker of every binding capability. **76 Done, 4 Planned**.
 |---------|--------|-------------|------------|------|
 | SQL query | Done | `connection.rs` | `query(sql)` | `test_query.py` |
 | Stream query | Done | `connection.rs` | `stream(sql)` | `test_query.py` |
+| Committed read | Done | `connection.rs` | `query_committed(sql, epoch=, at_least_epoch=, recent=)` | `test_committed_reads.py` |
+| AI functions | Done | `ai.rs` | `LaminarConfig(ai=AiConfig(...))` | `test_ai.py` |
 | `ExecuteResult` | Done | `execute.rs` | `execute(sql)` with DDL/DML introspection | `test_execute.py` |
 | `to_arrow()` | Done | `query.rs` | `result.to_arrow()` | `test_query.py` |
 | `to_pandas()` | Done | `query.rs` | `result.to_pandas()` | `test_query.py` |
@@ -105,15 +106,21 @@ Comprehensive tracker of every binding capability. **76 Done, 4 Planned**.
 | `next_timeout(ms)` | Done | `stream_subscription.rs` | `next_timeout(ms)` | `test_stream_subscription.py` |
 | `schema` property | Done | `stream_subscription.rs` | `sub.schema` | `test_stream_subscription.py` |
 | Iterator protocols | Done | `subscription.rs`, `stream_subscription.rs` | `__iter__`/`__aiter__` | `test_subscription.py` |
-| Callback subscription | Done | `types.py` | `MaterializedView.subscribe(handler=)` | `test_types.py` |
+| Filter and resume | Done | `connection.rs` | `subscribe_stream(name, filter=, as_of_epoch=, after_sequence=)` | `test_stream_subscription.py` |
+| Callback subscription | Done | `callback.rs` | `subscribe_callback()`, `subscribe_stream_callback()` | `test_callback_subscription.py` |
+| Change events | Done | `types.py` | `MaterializedView.subscribe(handler=)` | `test_types.py`, `test_stream_subscription.py` |
 
 ## Pipeline Control
 
 | Feature | Status | Rust Source | Python API | Test |
 |---------|--------|-------------|------------|------|
 | `start()` | Done | `connection.rs` | `conn.start()` | `test_connection.py` |
+| `stop()` / `last_fault` | Done | `connection.rs` | `conn.stop()`, `conn.last_fault` | `test_shutdown.py` |
+| `RestartPolicy` | Done | `config.rs` | `LaminarConfig(restart_policy=)` | `test_config.py` |
 | `shutdown()` | Done | `connection.rs` | `conn.shutdown()` | `test_shutdown.py` |
 | `checkpoint()` | Done | `connection.rs` | `conn.checkpoint()` | `test_checkpoint.py` |
+| `checkpoint_stats()` | Done | `checkpoint.rs` | `conn.checkpoint_stats()` | `test_checkpoint.py` |
+| Topology migration | Done | `topology.rs` | `migrate_topology()`, `declare_topology()`, `abandon_topology_migration()` | `test_topology_migration.py` |
 | `cancel_query(id)` | Done | `connection.rs` | `conn.cancel_query(id)` | `test_shutdown.py` |
 | `is_checkpoint_enabled` | Done | `connection.rs` | property | `test_connection.py` |
 | `pipeline_state` | Done | `connection.rs` | property | `test_metrics.py` |
@@ -128,6 +135,8 @@ Comprehensive tracker of every binding capability. **76 Done, 4 Planned**.
 | `sinks()` | Done | `connection.rs` | `conn.sinks()` → `list[SinkInfo]` | `test_catalog.py` |
 | `streams()` | Done | `connection.rs` | `conn.streams()` → `list[StreamInfo]` | `test_catalog.py` |
 | `queries()` | Done | `connection.rs` | `conn.queries()` → `list[QueryInfo]` | `test_catalog.py` |
+| `materialized_view_info()` | Done | `connection.rs` | `conn.materialized_view_info()` → `list[MaterializedViewInfo]` | `test_catalog.py` |
+| `connectors()` | Done | `connection.rs` | `conn.connectors()` → `list[ConnectorInfo]` | `test_catalog.py` |
 | `SourceInfo` | Done | `catalog.rs` | `name`, `schema`, `watermark_column` | `test_catalog.py` |
 | `SinkInfo` | Done | `catalog.rs` | `name` | `test_catalog.py` |
 | `StreamInfo` | Done | `catalog.rs` | `name`, `sql` | `test_catalog.py` |
@@ -175,9 +184,6 @@ Comprehensive tracker of every binding capability. **76 Done, 4 Planned**.
 | `MaterializedView` | Done | `types.py` | Stream wrapper with query/subscribe | `test_types.py` |
 | `ChangeEvent` | Done | `types.py` | Batch of change rows | `test_types.py` |
 | `ChangeRow` | Done | `types.py` | Single change row with dict access | `test_types.py` |
-| `TableStats` | Done | `types.py` | Frozen dataclass | `test_types.py` |
-| `Watermark` | Done | `types.py` | Frozen dataclass | `test_types.py` |
-| `CheckpointStatus` | Done | `types.py` | Frozen dataclass | `test_types.py` |
 | `Metrics` | Done | `types.py` | Wraps PipelineMetrics | `test_types.py` |
 
 ## Module-Level Functions & Aliases
@@ -187,8 +193,6 @@ Comprehensive tracker of every binding capability. **76 Done, 4 Planned**.
 | `sql(query)` | Done | `__init__.py` | Module-level SQL on default conn | `test_module_functions.py` |
 | `execute(query)` | Done | `__init__.py` | Module-level execute on default conn | `test_module_functions.py` |
 | `mv(conn, name)` | Done | `__init__.py` | Create MaterializedView helper | `test_module_functions.py` |
-| `Config` alias | Done | `__init__.py` | `Config = LaminarConfig` | `test_module_functions.py` |
-| `BatchWriter` alias | Done | `__init__.py` | `BatchWriter = Writer` | `test_module_functions.py` |
 
 ## Developer Experience
 
@@ -209,4 +213,3 @@ Comprehensive tracker of every binding capability. **76 Done, 4 Planned**.
 | File-based persistence | P3 | `open(path)` writes to disk |
 | Remote connections | P3 | `connect(uri)` to remote server |
 | Query cancellation timeout | P5 | `subscribe(sql, timeout=)` |
-| Graceful pipeline drain | P6 | Drain in-flight events before shutdown |

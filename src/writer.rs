@@ -1,128 +1,94 @@
-//! Streaming `Writer` class for batched inserts into a table.
-//!
-//! Usage:
-//!     with conn.writer("sensors") as w:
-//!         w.insert({"ts": 1, "value": 42.0})
-//!         w.insert({"ts": 2, "value": 43.0})
-//!     # auto-flushed on exit
+//! `Writer` pushes batches to one source.
 
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use laminar_db::{DbError, UntypedSourceHandle};
 use parking_lot::Mutex;
 use pyo3::prelude::*;
-use pyo3_arrow::PySchema;
 
+use crate::connection::PyConnection;
 use crate::conversion;
-use crate::error::{IngestionError, IntoPyResult};
+use crate::error::{IntoPyResult, writer_closed};
 
-/// A streaming writer for batched inserts into a table.
-#[pyclass(name = "Writer")]
+/// A writer for a source. Each insert reaches the source at once.
+///
+///     with conn.writer("sensors") as writer:
+///         writer.insert({"ts": 1, "value": 42.0})
+#[pyclass(name = "Writer", frozen)]
 pub struct Writer {
-    inner: Mutex<Option<laminar_db::api::Writer>>,
+    /// `None` once the writer is closed.
+    source: Mutex<Option<Arc<UntypedSourceHandle>>>,
+    /// Dropping the last reference to a connection stops the pipeline that reads the source.
+    _connection: Py<PyConnection>,
 }
-
-unsafe impl Send for Writer {}
-unsafe impl Sync for Writer {}
 
 #[pymethods]
 impl Writer {
-    /// Add data to the writer (writes through immediately).
+    /// Push data to the source.
     fn insert(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        let schema = {
-            let guard = self.inner.lock();
-            guard
-                .as_ref()
-                .ok_or_else(|| IngestionError::new_err("Writer is closed"))?
-                .schema()
-        };
-        let batches = conversion::python_to_batches(py, data, Some(schema.as_ref()))?;
-        py.detach(|| {
-            let mut guard = self.inner.lock();
-            let writer = guard
-                .as_mut()
-                .ok_or_else(|| IngestionError::new_err("Writer is closed"))?;
-            for batch in batches {
-                writer.write(batch).into_pyresult()?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Flush the writer buffer. Returns 0 (flush has no row count).
-    fn flush(&self, py: Python<'_>) -> PyResult<u64> {
-        py.detach(|| {
-            let mut guard = self.inner.lock();
-            let writer = guard
-                .as_mut()
-                .ok_or_else(|| IngestionError::new_err("Writer is closed"))?;
-            writer.flush().into_pyresult()?;
-            Ok(0)
-        })
-    }
-
-    /// Flush remaining data and close the writer.
-    fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let writer = {
-            let mut guard = self.inner.lock();
-            guard.take()
-        };
-        if let Some(w) = writer {
-            py.detach(|| w.close().into_pyresult())?;
-        }
+        let source = self.source()?;
+        let batches = conversion::python_to_batches(py, data)?;
+        py.detach(|| push_batches(&source, batches))?;
         Ok(())
     }
 
-    /// The name of the source this writer is writing to.
+    /// Kept for compatibility: inserts are not buffered, so this only checks that the writer is
+    /// open. Returns 0.
+    fn flush(&self) -> PyResult<u64> {
+        self.source().map(|_| 0)
+    }
+
+    /// Close the writer. Safe to call more than once.
+    fn close(&self) {
+        self.source.lock().take();
+    }
+
+    /// Name of the source.
     #[getter]
     fn name(&self) -> PyResult<String> {
-        let guard = self.inner.lock();
-        let writer = guard
-            .as_ref()
-            .ok_or_else(|| IngestionError::new_err("Writer is closed"))?;
-        Ok(writer.name().to_owned())
+        Ok(self.source()?.name().to_owned())
     }
 
-    /// The schema of the source as a PyArrow Schema.
+    /// Schema of the source as a PyArrow Schema.
     #[getter]
     fn schema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let schema_ref = {
-            let guard = self.inner.lock();
-            let writer = guard
-                .as_ref()
-                .ok_or_else(|| IngestionError::new_err("Writer is closed"))?;
-            writer.schema()
-        };
-        let py_schema = PySchema::from(schema_ref);
-        let obj = py_schema.into_pyarrow(py)?;
-        Ok(obj.into_pyobject(py)?.into_any().unbind())
+        conversion::schema_to_pyarrow(py, self.source()?.schema())
     }
 
-    /// Emit a watermark timestamp.
-    ///
-    /// Watermarks indicate that all events with timestamps <= the watermark
-    /// have been seen.
+    /// Declare that no event at or before `timestamp` will follow.
     fn watermark(&self, timestamp: i64) -> PyResult<()> {
-        let guard = self.inner.lock();
-        let writer = guard
-            .as_ref()
-            .ok_or_else(|| IngestionError::new_err("Writer is closed"))?;
-        writer.watermark(timestamp);
+        self.source()?.watermark(timestamp);
         Ok(())
     }
 
-    /// Get the current watermark value.
     #[getter]
     fn current_watermark(&self) -> PyResult<i64> {
-        let guard = self.inner.lock();
-        let writer = guard
-            .as_ref()
-            .ok_or_else(|| IngestionError::new_err("Writer is closed"))?;
-        Ok(writer.current_watermark())
+        Ok(self.source()?.current_watermark())
+    }
+
+    /// Batches waiting in the source's queue.
+    #[getter]
+    fn pending(&self) -> PyResult<usize> {
+        Ok(self.source()?.pending())
+    }
+
+    /// Capacity of the source's queue.
+    #[getter]
+    fn capacity(&self) -> PyResult<usize> {
+        Ok(self.source()?.capacity())
+    }
+
+    /// Whether the source's queue is over 80% full. An insert into a full queue fails.
+    #[getter]
+    fn is_backpressured(&self) -> PyResult<bool> {
+        Ok(self.source()?.is_backpressured())
     }
 
     fn __repr__(&self) -> String {
-        let guard = self.inner.lock();
-        match guard.as_ref() {
-            Some(w) => format!("Writer(source='{}', open)", w.name()),
-            None => "Writer(closed)".to_owned(),
+        match self.source() {
+            Ok(source) => format!("Writer(source='{}', open)", source.name()),
+            Err(_) => "Writer(closed)".to_owned(),
         }
     }
 
@@ -132,20 +98,39 @@ impl Writer {
 
     fn __exit__(
         &self,
-        py: Python<'_>,
-        _exc_type: Option<&Bound<'_, PyAny>>,
-        _exc_val: Option<&Bound<'_, PyAny>>,
-        _exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<bool> {
-        self.close(py)?;
-        Ok(false)
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_val: &Bound<'_, PyAny>,
+        _exc_tb: &Bound<'_, PyAny>,
+    ) -> bool {
+        self.close();
+        false
     }
 }
 
 impl Writer {
-    pub fn from_core(writer: laminar_db::api::Writer) -> Self {
+    pub fn new(source: UntypedSourceHandle, connection: Py<PyConnection>) -> Self {
         Self {
-            inner: Mutex::new(Some(writer)),
+            source: Mutex::new(Some(Arc::new(source))),
+            _connection: connection,
         }
     }
+
+    fn source(&self) -> PyResult<Arc<UntypedSourceHandle>> {
+        self.source.lock().clone().ok_or_else(writer_closed)
+    }
+}
+
+/// Fit `batches` to the source's schema, push them in order and return their row count. A batch the
+/// source rejects leaves the ones before it in the source.
+pub fn push_batches(source: &UntypedSourceHandle, batches: Vec<RecordBatch>) -> PyResult<u64> {
+    let mut rows = 0;
+    for batch in conversion::align_batches_to_schema(batches, source.schema())? {
+        let batch_rows = batch.num_rows() as u64;
+        source
+            .push_arrow(batch)
+            .map_err(DbError::from)
+            .into_pyresult()?;
+        rows += batch_rows;
+    }
+    Ok(rows)
 }

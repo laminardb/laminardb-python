@@ -2,7 +2,7 @@
 
 Single source-of-truth mapping every Rust feature to its Python binding status.
 
-**Current version**: 0.30.0
+**Current version**: 0.46.1
 
 ---
 
@@ -66,6 +66,7 @@ Single source-of-truth mapping every Rust feature to its Python binding status.
 | SQL query | `conn.query(sql)` | Implemented |
 | SQL query (alias) | `conn.sql(sql)` | Implemented |
 | Stream results | `conn.stream(sql)` | Implemented |
+| `LaminarDB::query_committed()` | `conn.query_committed(sql, ...)` | Implemented |
 | Explain plan | `conn.explain(sql)` | Implemented |
 | Table statistics | `conn.stats(table)` | Implemented |
 | Query stream/view | `conn.query_stream(name, where)` | Implemented |
@@ -102,6 +103,8 @@ Single source-of-truth mapping every Rust feature to its Python binding status.
 | Non-blocking poll | `sub.try_next()` | Implemented |
 | Timeout poll | `sub.next_timeout(ms)` | Implemented |
 | Blocking next | `sub.next()` | Implemented |
+| Filter and resume | `subscribe_stream(name, filter=, as_of_epoch=, after_sequence=)` | Implemented |
+| Callback | `conn.subscribe_callback()` / `conn.subscribe_stream_callback()` | Implemented |
 | Cancel | `sub.cancel()` | Implemented |
 | Iterator protocol | `for batch in sub:` | Implemented |
 | Async iterator protocol | `async for batch in sub:` | Implemented |
@@ -111,8 +114,13 @@ Single source-of-truth mapping every Rust feature to its Python binding status.
 | Rust API | Python Method | Status |
 |----------|---------------|--------|
 | Start pipeline | `conn.start()` | Implemented |
+| Stop pipeline | `conn.stop()` | Implemented |
+| Restart policy | `LaminarConfig(restart_policy=RestartPolicy())` | Implemented |
+| Last fault | `conn.last_fault` | Implemented |
 | Shutdown pipeline | `conn.shutdown()` | Implemented |
-| Trigger checkpoint | `conn.checkpoint()` | Implemented |
+| Trigger checkpoint | `conn.checkpoint(timeout_ms=)` | Implemented |
+| Checkpoint statistics | `conn.checkpoint_stats()` | Implemented |
+| Topology migration | `conn.migrate_topology()` / `declare_topology()` / `abandon_topology_migration()` | Implemented |
 | Pipeline state | `conn.pipeline_state` | Implemented |
 | Pipeline watermark | `conn.pipeline_watermark` | Implemented |
 | Total events | `conn.total_events_processed` | Implemented |
@@ -130,6 +138,16 @@ Single source-of-truth mapping every Rust feature to its Python binding status.
 | Sink info | `conn.sinks()` | Implemented |
 | Stream info | `conn.streams()` | Implemented |
 | Query info | `conn.queries()` | Implemented |
+| Materialized view info | `conn.materialized_view_info()` | Implemented |
+| Connector registry | `conn.connectors()` | Implemented |
+
+### AI Functions
+
+| Rust API | Python Method | Status |
+|----------|---------------|--------|
+| `ModelRegistry` | `AiConfig(models, providers=, defaults=)` | Implemented |
+| `AnthropicProvider`, `OpenAiProvider`, `RateLimitedProvider` | `AiProvider.anthropic()` / `AiProvider.openai()` | Implemented |
+| `LocalProvider` (ONNX) | `AiModel.local()` | Implemented |
 
 ### Pipeline Metrics & Observability
 
@@ -152,8 +170,6 @@ Single source-of-truth mapping every Rust feature to its Python binding status.
 | `result.df()` | `result.to_pandas()` | Implemented |
 | `result.pl()` | `result.to_polars()` | Implemented |
 | `result.arrow()` | `result.to_arrow()` | Implemented |
-| `Config` | `LaminarConfig` | Implemented |
-| `BatchWriter` | `Writer` | Implemented |
 
 ---
 
@@ -168,12 +184,17 @@ Connectors are used via SQL DDL from Python. The Python bindings expose all conn
 | PostgreSQL CDC | yes | -- | `postgres-cdc` | Available via SQL DDL |
 | PostgreSQL Sink | -- | yes | `postgres-sink` | Available via SQL DDL |
 | Delta Lake | yes | yes | `delta-lake` | Available via SQL DDL |
-| Apache Iceberg | -- | yes | `iceberg` | Available via SQL DDL |
+| Apache Iceberg | yes | yes | `iceberg` | Available via SQL DDL |
 | Parquet Lookup | yes | -- | `parquet-lookup` | Available via SQL DDL |
 | Files | yes | yes | `files` | Available via SQL DDL |
 | MongoDB CDC | yes | yes | `mongodb-cdc` | Available via SQL DDL |
 | OpenTelemetry | yes | -- | `otel` | Available via SQL DDL |
 | NATS | yes | yes | `nats` | Available via SQL DDL |
+| RabbitMQ | yes | yes | `rabbitmq` | Available via SQL DDL |
+| IBM MQ | yes | yes | `ibmmq` | Available via SQL DDL; needs the IBM MQ client library at run time |
+| Generator | yes | -- | always | Available via SQL DDL |
+| FIX | yes | -- | `fix` | Opt-in Cargo feature |
+| FpML format | -- | -- | `fpml` | Opt-in Cargo feature |
 
 ---
 
@@ -185,9 +206,6 @@ Connectors are used via SQL DDL from Python. The Python bindings expose all conn
 | `ChangeEvent` / `ChangeRow` CDC types | `types.py` | Implemented |
 | `Schema` / `Column` wrappers | `types.py` | Implemented |
 | `Metrics` wrapper | `types.py` | Implemented |
-| `TableStats` dataclass | `types.py` | Implemented |
-| `Watermark` dataclass | `types.py` | Implemented |
-| `CheckpointStatus` dataclass | `types.py` | Implemented |
 | Module-level `sql()` / `execute()` | `__init__.py` | Implemented |
 | Module-level `mv()` | `__init__.py` | Implemented |
 | PEP 561 type stubs | `_laminardb.pyi` | Implemented |
@@ -204,18 +222,17 @@ These features exist in the `laminar-db` or `laminar-core` Rust crates but are n
 | Typed subscriptions (`subscribe::<T>()`) | Python is dynamically typed; uses Arrow-based results |
 | `#[derive(Record)]` / `#[derive(FromRow)]` macros | Rust compile-time; Python uses dict/DataFrame ingestion |
 | UDF registration | Not yet implemented in Python bindings |
-| Deployment profiles | Rust-only configuration; builder API pattern |
-| Distributed delta mode | Feature-gated in Rust; not exposed to Python |
-| JIT compilation controls | Enabled at compile time; no Python-level knobs |
+| Process functions (`process-remote`) | Need a separate worker package that is not published on PyPI |
+| Cluster mode | Belongs to the LaminarDB server |
+| Pipeline tuning (batch window, drain budgets, channel capacity) | The core's defaults fit embedded use |
 | Connector SDK (custom connectors) | Rust trait-based; Python users use SQL DDL |
 | Ring 0/1/2 architecture controls | Internal engine detail |
-| WAL/checkpoint low-level config | Exposed partially via `LaminarConfig` |
 
 ---
 
 ## Error Code Coverage
 
-All 17 error codes from `laminar_db::api::codes` are registered in the Python `laminardb.codes` module:
+Every error code from `laminar_db::api::codes` is registered in the Python `laminardb.codes` module:
 
 | Code | Constant | Python Exception |
 |------|----------|-----------------|
@@ -250,43 +267,7 @@ LaminarError (base)
 ├── SchemaError         (200-299)
 ├── SubscriptionError   (500-599)
 ├── StreamError
+│   └── TopologyMigrationNotStartedError
 ├── CheckpointError
 └── ConnectorError
 ```
-
----
-
-## Rust Module Index
-
-| Module | Responsibility |
-|--------|---------------|
-| `lib.rs` | Module entry point, `open()`/`connect()`, error codes submodule |
-| `connection.rs` | `Connection` pyclass (40+ methods), DuckDB aliases |
-| `query.rs` | `QueryResult` pyclass with multi-format export |
-| `conversion.rs` | Python <-> Arrow type conversions (10 input formats) |
-| `writer.rs` | `Writer` pyclass for streaming inserts with watermarks |
-| `subscription.rs` | `Subscription` pyclass for continuous queries (sync) |
-| `async_support.rs` | Tokio runtime, `AsyncSubscription` for asyncio |
-| `stream_subscription.rs` | `StreamSubscription` + `AsyncStreamSubscription` |
-| `execute.rs` | `ExecuteResult` for DDL/DML introspection |
-| `error.rs` | Exception hierarchy, core error -> Python error mapping |
-| `config.rs` | `LaminarConfig` pyclass |
-| `catalog.rs` | `SourceInfo`, `SinkInfo`, `StreamInfo`, `QueryInfo` |
-| `metrics.rs` | `PipelineMetrics`, `PipelineTopology`, source/stream metrics |
-
----
-
-## Phase Completion Summary
-
-| Area | Python Coverage |
-|------|----------------|
-| Core API (Connection methods) | 40+ methods, 100% of Rust `api` module |
-| Input formats | 10/10 |
-| Output formats | 6/6 + fetch methods |
-| Connectors (via SQL DDL) | All connectors enabled in `Cargo.toml` |
-| Error codes | 17/17 |
-| Exception types | 9/9 |
-| Subscription types | 4/4 (sync, async, stream sync, stream async) |
-| Pipeline observability | 100% (metrics, topology, source/stream metrics) |
-| Type stubs (PEP 561) | 800+ lines, passes `mypy --strict` |
-| Free-threaded Python | All pyclasses `Send + Sync` |

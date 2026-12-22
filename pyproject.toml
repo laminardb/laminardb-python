@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "laminardb"
-version = "0.30.0"
+version = "0.46.1"
 description = "Python bindings for LaminarDB streaming SQL database"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -50,6 +50,11 @@ dev = [
 python-source = "python"
 module-name = "laminardb._laminardb"
 features = ["pyo3/extension-module"]
+# Path patches in Cargo.toml; Maturin packs path dependencies only.
+include = [
+    { path = "laminardb/vendor/quick-xml/**/*", format = "sdist" },
+    { path = "laminardb/vendor/rdkafka-sys/**/*", format = "sdist" },
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

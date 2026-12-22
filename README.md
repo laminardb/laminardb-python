@@ -43,11 +43,11 @@ Data flows through **sources** (ingest) → **streams** (transform via continuou
 
 ```python
 conn = laminardb.open(":memory:")                           # in-memory
-conn = laminardb.open("mydb")                               # path-based
+conn = laminardb.open("mydb")                               # the name does not select storage
 conn = laminardb.connect(":memory:")                         # alias for open(":memory:")
 
-config = laminardb.LaminarConfig(buffer_size=131072, checkpoint_interval_ms=5000)
-conn = laminardb.open(":memory:", config=config)
+config = laminardb.LaminarConfig(storage_dir="data", checkpoint_interval_ms=5000)
+conn = laminardb.open("mydb", config=config)
 
 with laminardb.open(":memory:") as conn:   # context manager (auto-closes)
     ...
@@ -56,7 +56,12 @@ async with laminardb.open(":memory:") as conn:  # async context manager
     ...
 ```
 
-**Properties:** `is_closed`, `pipeline_state`, `pipeline_watermark`, `total_events_processed`, `source_count`, `sink_count`, `active_query_count`, `is_checkpoint_enabled`
+`LaminarConfig` also sets the delivery guarantee, restart policy, checkpoint object store
+(`object_store_url="s3://bucket/prefix"`; also `gs://` and `abfss://`), memory and row limits, and
+`${NAME}` values for connector options. The [type stubs](python/laminardb/_laminardb.pyi) document
+every option.
+
+**Properties:** `is_closed`, `last_fault`, `pipeline_state`, `pipeline_watermark`, `total_events_processed`, `source_count`, `sink_count`, `active_query_count`, `is_checkpoint_enabled`
 
 ## Data Ingestion
 
@@ -83,7 +88,12 @@ with conn.writer("sensors") as w:
     print(w.name)           # "sensors"
     print(w.schema)         # pyarrow.Schema
     print(w.current_watermark)
+    print(w.pending, w.capacity, w.is_backpressured)
 ```
+
+Each insert reaches the source at once. An insert into a full queue raises `IngestionError`: slow down
+while `is_backpressured`, or create the source `WITH ('buffer_size' = '65536')`. The default holds 2048
+batches.
 
 SQL columns used by `WATERMARK FOR` or event-time window functions must be
 declared as `TIMESTAMP`. The writer's explicit watermark value remains an epoch
@@ -122,7 +132,7 @@ conn.create_table("metrics", {"ts": "int64", "value": "float64"})  # Python dict
 conn.create_table("logs", pa.schema([("ts", pa.int64())]))  # PyArrow schema
 
 exec_result = conn.execute("CREATE SOURCE s (id BIGINT)")
-exec_result.result_type   # "ddl" | "query" | "rows_affected" | "metadata"
+exec_result.result_type   # "ddl" | "query" | "rows_affected" | "metadata" | "topology_migration"
 exec_result.ddl_type      # "CREATE SOURCE"
 exec_result.ddl_object    # "s"
 int(exec_result)          # rows affected
@@ -130,34 +140,53 @@ exec_result.to_query_result()  # QueryResult | None
 
 conn.list_tables()        # source names (alias: conn.tables())
 conn.schema("sensors")    # pyarrow.Schema
-conn.explain("SELECT 1")  # query plan string
+conn.explain("SELECT 1")  # query plan, one "key: value" line per property
 conn.stats("sensors")     # per-source statistics dict
 ```
 
+## AI Functions
+
+`ai_classify`, `ai_sentiment`, `ai_embed`, `ai_extract`, `ai_complete`, `ai_summarize`,
+`ai_translate` and `ai_gen` run a model on each row of a stream:
+
+```python
+import os
+
+import laminardb
+from laminardb import AiConfig, AiModel, AiProvider, LaminarConfig
+
+ai = AiConfig(
+    models={
+        "writer": AiModel.remote("anthropic", "claude-haiku-5-5", ["complete", "summarize"]),
+        "scorer": AiModel.local("hf:onnx-community/finbert", ["sentiment"]),
+    },
+    providers={"anthropic": AiProvider.anthropic(os.environ["ANTHROPIC_API_KEY"])},
+    defaults={"summarize": "writer", "sentiment": "scorer"},
+    model_cache_dir="models",
+)
+conn = laminardb.open("news", config=LaminarConfig(ai=ai))
+conn.execute("CREATE SOURCE headlines (id BIGINT, text VARCHAR)")
+conn.execute("CREATE STREAM scored AS SELECT id, text, ai_sentiment(text) AS score FROM headlines")
+conn.execute("CREATE STREAM summaries AS SELECT id, score, ai_summarize(text) AS summary FROM scored")
+```
+
+- A stream can call one AI function, as a top-level column of its `SELECT`. The result is `NULL` when the
+  call fails; `SELECT * FROM laminar.ai_calls` shows each call and `laminar.models` the configured models.
+- Give each task you use a model in `defaults`. LaminarDB 0.46.1 rejects named arguments such as
+  `model => 'writer'` in `CREATE STREAM`, so `ai_classify` works with local models only: a remote one
+  needs `labels => ...`.
+- `AiProvider.openai(key, base_url=...)` reaches any server that speaks the OpenAI API.
+- Local models serve `classify`, `sentiment` and `embed`. They need ONNX Runtime 1.24 or newer: set
+  `ORT_DYLIB_PATH` if the library is not on the system search path.
+
 ## Subscriptions
 
-### Sync — continuous query
-
-```python
-sub = conn.subscribe("SELECT * FROM sensors")
-for result in sub:                    # blocks until data arrives
-    df = result.to_pandas()
-batch = sub.try_next()                # non-blocking: QueryResult | None
-sub.cancel()
-```
-
-### Async — continuous query
-
-```python
-sub = await conn.subscribe_async("SELECT * FROM sensors")
-async for result in sub:
-    df = result.to_pandas()
-sub.cancel()
-```
+To follow new rows, create a stream and subscribe to it by name.
 
 ### Named stream subscriptions
 
 ```python
+conn.execute("CREATE STREAM alerts AS SELECT * FROM sensors WHERE value > 40")
 sub = conn.subscribe_stream("alerts")
 sub.schema                            # pyarrow.Schema
 
@@ -187,30 +216,89 @@ async for batch in sub:
 sub.cancel()
 ```
 
-`SubscriptionFrame.sequence` is local to the subscription portal; durable
-progress is identified by a barrier's checkpoint `epoch`.
+`subscribe_stream*()` also take `filter="qty > 100"`, and `as_of_epoch=` or `after_sequence=` to
+resume after a barrier's `epoch` or a frame's `sequence`. Resuming needs a stream that keeps history:
+`CREATE STREAM alerts AS SELECT ... WITH ('retain_history' = '64mb')`.
+
+A subscription to a materialized view delivers the view's current rows first, then each change. Rows of
+an aggregating view carry a `__weight` column: positive for an added row, negative for a removed one.
 
 ### Callback subscriptions
 
 ```python
-handle = conn.subscribe_callback("SELECT * FROM sensors", lambda b: print(b.to_dicts()))
-handle = conn.subscribe_stream_callback("alerts", on_data)
+handle = conn.subscribe_stream_callback("alerts", lambda b: print(b.to_dicts()))
 handle.is_active    # bool
-handle.wait()       # block until callback thread finishes
 handle.cancel()     # stop receiving
+handle.wait()       # block until callback thread finishes
+```
+
+### One query's result, batch by batch
+
+`subscribe()`, `subscribe_async()` and `subscribe_callback()` take SQL. They run it once over the rows
+present now, deliver its result batches as they are produced, and end:
+
+```python
+for batch in conn.subscribe("SELECT * FROM sensors"):
+    batch.to_pandas()
+
+async for batch in await conn.subscribe_async("SELECT * FROM sensors"):
+    batch.to_pandas()
+
+conn.subscribe_callback("SELECT * FROM sensors", lambda b: print(b.to_dicts())).wait()
 ```
 
 ## Pipeline Control
 
 ```python
 conn.start()                    # start the streaming pipeline
-conn.shutdown()                 # graceful shutdown
+conn.stop()                     # stop it; start() runs it again
+conn.shutdown()                 # drain in-flight events and stop for good
 conn.cancel_query(query_id)     # cancel a running query
-
-if conn.is_checkpoint_enabled:  # requires checkpoint_interval_ms in config
-    result = conn.checkpoint()  # CheckpointResult
-    print(result.checkpoint_id)
+conn.last_fault                 # why the pipeline last failed, or None
 ```
+
+### Checkpoints
+
+```python
+config = laminardb.LaminarConfig(
+    storage_dir="data",
+    checkpoint_interval_ms=10_000,              # or manual_checkpoints=True
+    delivery_guarantee="at-least-once",         # needs replayable sources, such as Kafka
+    restart_policy=laminardb.RestartPolicy(),   # restart a failed pipeline from its checkpoint
+)
+
+result = conn.checkpoint()      # CheckpointResult: checkpoint_id, epoch, duration_ms
+stats = conn.checkpoint_stats() # CheckpointStats | None
+
+# Materialized views as of one checkpoint, not their live rows
+rows = conn.query_committed("SELECT * FROM positions")
+rows.epoch, rows.checkpoint_id, rows.taken_at_ms
+conn.query_committed("SELECT * FROM positions", at_least_epoch=result.epoch)
+```
+
+### Changing a checkpointed pipeline
+
+A reopened database continues from its last checkpoint only if it is given the definitions the
+checkpoint was taken with. `declare_topology()` turns any difference into a migration, which keeps the
+state of every object it leaves alone:
+
+```python
+conn = laminardb.open("mydb", config=config)
+if conn.declare_topology(definitions).status != "migrated":   # a script of CREATE statements
+    conn.execute(definitions)
+conn.start()
+```
+
+Change a running database with a script of `CREATE` and `DROP` statements:
+
+```python
+receipt = conn.migrate_topology("CREATE STREAM large AS SELECT * FROM trades WHERE qty > 100")
+[(o.name, o.change) for o in receipt.objects]   # "kept", "added" or "removed"
+```
+
+To change an object's definition, drop it in one migration and create it in the next: it starts empty.
+`abandon_topology_migration()` undoes a migration while the pipeline is stopped and has not yet
+committed a checkpoint. All of this needs checkpoints in a local directory, not an object store.
 
 ## Catalog & Metrics
 
@@ -223,6 +311,8 @@ conn.list_sinks()
 for s in conn.sources():    print(s.name, s.schema, s.watermark_column)  # SourceInfo
 for s in conn.streams():    print(s.name, s.sql)                         # StreamInfo
 for s in conn.sinks():      print(s.name)                                # SinkInfo
+for v in conn.materialized_view_info(): print(v.name, v.sql, v.state)    # MaterializedViewInfo
+for c in conn.connectors(): print(c.name, c.is_source, c.is_sink)        # ConnectorInfo
 for q in conn.queries():    print(q.id, q.sql, q.active)                 # QueryInfo
 
 # Pipeline metrics
@@ -256,12 +346,13 @@ except laminardb.QueryError as e:
 | Exception | When raised |
 |-----------|------------|
 | `LaminarError` | Base class |
-| `ConnectionError` | Connection lifecycle failures |
+| `ConnectionError` | Connection closed or cannot be opened |
 | `QueryError` | SQL syntax errors, missing tables |
 | `IngestionError` | Data insertion failures, type mismatches |
 | `SchemaError` | Schema conflicts, table already exists |
 | `SubscriptionError` | Subscription failures, timeouts |
-| `StreamError` | Stream/materialized view failures |
+| `StreamError` | Pipeline failures |
+| `TopologyMigrationNotStartedError` | A `StreamError`: the migration in `.receipt` was recorded, but its pipeline did not start |
 | `CheckpointError` | Checkpoint operation failures |
 | `ConnectorError` | External connector failures |
 
@@ -290,13 +381,17 @@ handle = mv.subscribe(handler=lambda e: [print(r["device"]) for r in e])
 
 ```bash
 git clone https://github.com/laminardb/laminardb-python.git
-git clone https://github.com/laminardb/laminardb.git  # sibling directory
 cd laminardb-python
+git clone --branch v0.46.1 https://github.com/laminardb/laminardb.git  # inside this repository
 python -m venv .venv && source .venv/bin/activate  # .venv\Scripts\activate on Windows
 pip install maturin && maturin develop --extras dev
 ```
 
 **Prerequisites:** Rust 1.95+, Python 3.11+, cmake, pkg-config, libclang-dev (Linux)
+
+Wheels include every connector except the ones behind these opt-in Cargo features, for
+`maturin develop --features ...`: `cloud-all` (S3, Azure and GCS tables for Delta Lake and Iceberg),
+`delta-lake-unity`, `delta-lake-glue`, `kafka-zstd`, `fix` and `fpml`.
 
 ```bash
 pytest tests/ -v               # tests

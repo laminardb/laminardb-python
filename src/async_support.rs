@@ -1,67 +1,29 @@
-//! Async support: Tokio runtime management and async Python classes.
+//! Blocking on core calls, and the asynchronous query subscription.
 
+use std::future::Future;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
-use parking_lot::Mutex;
 use pyo3::exceptions::PyStopAsyncIteration;
 use pyo3::prelude::*;
+use pyo3_async_runtimes::tokio::{future_into_py, get_runtime};
 
-use crate::error::IntoPyResult;
-use crate::query::QueryResult;
+use crate::reader::{Reader, RunningQuery};
 
-// ---------------------------------------------------------------------------
-// Global Tokio runtime
-// ---------------------------------------------------------------------------
-
-// The runtime lives for the process lifetime. OnceLock does not support take(),
-// and daemon worker threads exit automatically when the process exits.
-static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
-/// Get or create the global Tokio runtime.
-///
-/// laminar-db uses `tokio::Handle::try_current()` to detect an existing runtime.
-/// If none is found, it creates a temporary current-thread runtime per call,
-/// which causes background tasks (spawned during query execution) to be dropped
-/// before they complete. By entering this persistent multi-thread runtime before
-/// all API calls, spawned tasks run on our worker pool and complete properly.
-pub fn runtime() -> &'static tokio::runtime::Runtime {
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("laminardb-worker")
-            .build()
-            .expect("Failed to create Tokio runtime")
-    })
+/// Run a core call to completion on this thread, detached from the interpreter. Tasks the call
+/// spawns outlive it on the shared runtime.
+pub fn block_on<F>(py: Python<'_>, call: F) -> F::Output
+where
+    F: Future + Send,
+    F::Output: Send,
+{
+    // A finalizer can run on a runtime worker, where only `block_in_place` allows blocking.
+    py.detach(|| tokio::task::block_in_place(|| get_runtime().block_on(call)))
 }
 
-// ---------------------------------------------------------------------------
-// Send/Sync wrapper for subscription inner types
-// ---------------------------------------------------------------------------
-
-/// Wrapper asserting `Send + Sync` for types protected by a `Mutex`.
-///
-/// # Safety
-///
-/// All access to the inner value is serialized through the `Mutex`.
-/// The wrapped types (`QueryStream`, `ArrowSubscription`) are only accessed
-/// by one thread at a time and do not contain thread-local state.
-pub(crate) struct SyncCell<T>(pub(crate) Mutex<Option<T>>);
-
-// Safety: Access is serialized through the Mutex. The wrapped subscription
-// types are safe to send between threads (they contain Arc-based buffers
-// and channel receivers with no thread-affinity).
-unsafe impl<T> Send for SyncCell<T> {}
-unsafe impl<T> Sync for SyncCell<T> {}
-
-// ---------------------------------------------------------------------------
-// Async subscription
-// ---------------------------------------------------------------------------
-
-/// An asynchronous subscription to a continuous query.
-#[pyclass(name = "AsyncSubscription")]
+/// The result batches of one query, awaited as they are produced.
+#[pyclass(name = "AsyncSubscription", frozen)]
 pub struct AsyncSubscription {
-    inner: Arc<SyncCell<laminar_db::api::QueryStream>>,
+    reader: Arc<Reader<RunningQuery>>,
 }
 
 #[pymethods]
@@ -69,27 +31,19 @@ impl AsyncSubscription {
     /// Whether the subscription is still active.
     #[getter]
     fn is_active(&self) -> bool {
-        let guard = self.inner.0.lock();
-        guard.as_ref().is_some_and(|s| s.is_active())
+        self.reader.is_active()
     }
 
     /// Cancel the subscription.
-    fn cancel(&self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| {
-            let mut guard = self.inner.0.lock();
-            if let Some(stream) = guard.as_mut() {
-                stream.cancel();
-            }
-            Ok(())
-        })
+    fn cancel(&self) {
+        self.reader.cancel();
     }
 
-    fn __repr__(&self) -> String {
-        let guard = self.inner.0.lock();
-        match guard.as_ref() {
-            Some(s) if s.is_active() => "AsyncSubscription(active)".to_owned(),
-            Some(_) => "AsyncSubscription(finished)".to_owned(),
-            None => "AsyncSubscription(cancelled)".to_owned(),
+    fn __repr__(&self) -> &'static str {
+        if self.is_active() {
+            "AsyncSubscription(active)"
+        } else {
+            "AsyncSubscription(finished)"
         }
     }
 
@@ -98,30 +52,12 @@ impl AsyncSubscription {
     }
 
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        if !self.is_active() {
-            return Err(PyStopAsyncIteration::new_err(()));
-        }
-        let cell = self.inner.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            // Run the blocking next() on the tokio blocking thread pool
-            // so we don't block the Python thread or a tokio worker.
-            let result = tokio::task::spawn_blocking(move || {
-                let _rt = runtime().enter();
-                let mut guard = cell.0.lock();
-                match guard.as_mut() {
-                    Some(stream) => stream.next().into_pyresult(),
-                    None => Ok(None),
-                }
-            })
-            .await
-            .map_err(|e| {
-                pyo3::exceptions::PyRuntimeError::new_err(format!("Task join error: {e}"))
-            })??;
-
-            match result {
-                Some(batch) => Ok(QueryResult::from_batch(batch)),
-                None => Err(PyStopAsyncIteration::new_err(())),
-            }
+        let reader = Arc::clone(&self.reader);
+        future_into_py(py, async move {
+            reader
+                .next()
+                .await?
+                .ok_or_else(|| PyStopAsyncIteration::new_err(()))
         })
     }
 
@@ -131,43 +67,34 @@ impl AsyncSubscription {
 
     fn __exit__(
         &self,
-        py: Python<'_>,
-        _exc_type: Option<&Bound<'_, PyAny>>,
-        _exc_val: Option<&Bound<'_, PyAny>>,
-        _exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<bool> {
-        self.cancel(py)?;
-        Ok(false)
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_val: &Bound<'_, PyAny>,
+        _exc_tb: &Bound<'_, PyAny>,
+    ) -> bool {
+        self.cancel();
+        false
     }
 
     fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-        let obj: Py<PyAny> = slf.into_any();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(obj) })
+        future_into_py(py, async move { Ok(slf) })
     }
 
     fn __aexit__<'py>(
         &self,
         py: Python<'py>,
-        _exc_type: Option<&Bound<'py, PyAny>>,
-        _exc_val: Option<&Bound<'py, PyAny>>,
-        _exc_tb: Option<&Bound<'py, PyAny>>,
+        _exc_type: &Bound<'py, PyAny>,
+        _exc_val: &Bound<'py, PyAny>,
+        _exc_tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.cancel(py)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async { Ok(false) })
-    }
-
-    fn __del__(&self) {
-        let mut guard = self.inner.0.lock();
-        if let Some(stream) = guard.as_mut() {
-            stream.cancel();
-        }
+        self.cancel();
+        future_into_py(py, async { Ok(false) })
     }
 }
 
 impl AsyncSubscription {
-    pub fn from_core(stream: laminar_db::api::QueryStream) -> Self {
+    pub fn new(query: RunningQuery) -> Self {
         Self {
-            inner: Arc::new(SyncCell(Mutex::new(Some(stream)))),
+            reader: Arc::new(Reader::new(query)),
         }
     }
 }
