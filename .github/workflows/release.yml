@@ -102,7 +102,7 @@ jobs:
       - name: Build sdist
         uses: PyO3/maturin-action@v1
         with:
-          maturin-version: "1.7.8"
+          maturin-version: "1.17.0"
           command: sdist
           args: --out dist
       - name: Check that the sdist resolves on its own
