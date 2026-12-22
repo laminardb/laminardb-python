@@ -62,6 +62,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG }}
+      - name: Allow the long paths of the core
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
       - uses: ./.github/actions/clone-core
       - uses: actions/setup-python@v5
         with:
@@ -75,9 +78,9 @@ jobs:
           manylinux: "2_28"
           before-script-linux: |
             # Install build dependencies for rdkafka (cmake, ssl, curl, sasl),
-            # rocksdb (clang), and vendored OpenSSL (Perl IPC::Cmd).
+            # rocksdb (clang), and vendored OpenSSL (Perl IPC::Cmd and Time::Piece).
             if command -v yum &> /dev/null; then
-              yum install -y cmake3 clang-devel pkgconfig openssl-devel libcurl-devel cyrus-sasl-devel zlib-devel perl-IPC-Cmd
+              yum install -y cmake3 clang-devel pkgconfig openssl-devel libcurl-devel cyrus-sasl-devel zlib-devel perl-IPC-Cmd perl-Time-Piece
               ln -sf /usr/bin/cmake3 /usr/bin/cmake || true
             elif command -v apt-get &> /dev/null; then
               apt-get update && apt-get install -y cmake pkg-config libclang-dev zlib1g-dev libcurl4-openssl-dev libsasl2-dev libipc-cmd-perl
