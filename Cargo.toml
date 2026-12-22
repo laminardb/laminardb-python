@@ -1,6 +1,6 @@
 [package]
 name = "laminardb"
-version = "0.30.0"
+version = "0.46.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -12,18 +12,23 @@ name = "_laminardb"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.28", features = ["extension-module", "abi3-py311", "anyhow"] }
+pyo3 = { version = "0.28", features = ["extension-module", "abi3-py311"] }
 pyo3-async-runtimes = { version = "0.28", features = ["tokio-runtime"] }
-pyo3-arrow = "0.17"
+pyo3-arrow = "0.18"
 
-arrow = { version = "=58.4.0", features = ["ffi"] }
-arrow-array = "=58.4.0"
-arrow-schema = "=58.4.0"
-arrow-json = "=58.4.0"
-arrow-csv = "=58.4.0"
+arrow = { version = "59", features = ["ffi"] }
+arrow-array = "59"
+arrow-schema = "59"
+arrow-json = "59"
+arrow-csv = "59"
 
 laminar-db = { path = "laminardb/crates/laminar-db", package = "laminar-db", default-features = false, features = [
     "api",
+    "aws",
+    "gcs",
+    "azure",
+    "remote",
+    "local",
     "kafka",
     "postgres-cdc",
     "postgres-sink",
@@ -35,27 +40,40 @@ laminar-db = { path = "laminardb/crates/laminar-db", package = "laminar-db", def
     "mongodb-cdc",
     "otel",
     "nats",
+    "rabbitmq",
+    "ibmmq",
 ] }
 laminar-core = { path = "laminardb/crates/laminar-core", package = "laminar-core" }
 
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
 futures = "0.3"
 parking_lot = "0.12"
-anyhow = "1"
 
 [features]
 default = []
-# Cloud storage backends for Delta Lake / Iceberg connectors
+# Cloud storage and catalogs for the Delta Lake and Iceberg connectors
 delta-lake-s3 = ["laminar-db/delta-lake-s3"]
 delta-lake-azure = ["laminar-db/delta-lake-azure"]
 delta-lake-gcs = ["laminar-db/delta-lake-gcs"]
 delta-lake-unity = ["laminar-db/delta-lake-unity"]
 delta-lake-glue = ["laminar-db/delta-lake-glue"]
-# Enable all cloud storage backends
-cloud-all = ["delta-lake-s3", "delta-lake-azure", "delta-lake-gcs"]
+iceberg-gcs = ["laminar-db/iceberg-gcs"]
+iceberg-azure = ["laminar-db/iceberg-azure"]
+# Every cloud storage backend
+cloud-all = ["delta-lake-s3", "delta-lake-azure", "delta-lake-gcs", "iceberg-gcs", "iceberg-azure"]
+# Connectors that build C or C++ libraries with CMake
+kafka-zstd = ["laminar-db/kafka-zstd"]
+fix = ["laminar-db/fix"]
+fpml = ["laminar-db/fpml"]
 
 [profile.release]
 lto = true
 codegen-units = 1
 strip = "symbols"
+
+# Cargo ignores the patches of a dependency's workspace, so repeat the core's own.
+[patch.crates-io]
+quick-xml = { path = "laminardb/vendor/quick-xml" }
+rdkafka-sys = { path = "laminardb/vendor/rdkafka-sys" }

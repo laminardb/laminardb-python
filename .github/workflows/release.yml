@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build (for example, v0.30.0)"
+        description: "Existing release tag to build (for example, v0.46.1)"
         required: true
         type: string
 
@@ -26,8 +26,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG }}
-      - name: Clone laminardb monorepo
-        run: git clone --depth 1 https://github.com/laminardb/laminardb.git laminardb
       - name: Extract tag version
         id: tag
         run: echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
@@ -64,8 +62,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG }}
-      - name: Clone laminardb monorepo
-        run: git clone --depth 1 https://github.com/laminardb/laminardb.git laminardb
+      - uses: ./.github/actions/clone-core
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -74,7 +71,7 @@ jobs:
         with:
           maturin-version: "1.7.8"
           target: ${{ matrix.target }}
-          args: --release --out dist
+          args: --release --locked --out dist
           manylinux: "2_28"
           before-script-linux: |
             # Install build dependencies for rdkafka (cmake, ssl, curl, sasl),
@@ -84,10 +81,6 @@ jobs:
               ln -sf /usr/bin/cmake3 /usr/bin/cmake || true
             elif command -v apt-get &> /dev/null; then
               apt-get update && apt-get install -y cmake pkg-config libclang-dev zlib1g-dev libcurl4-openssl-dev libsasl2-dev libipc-cmd-perl
-            fi
-            # Ensure the monorepo exists inside the container
-            if [ ! -d "laminardb" ]; then
-              git clone --depth 1 https://github.com/laminardb/laminardb.git laminardb
             fi
       - uses: actions/upload-artifact@v4
         with:
@@ -102,14 +95,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG }}
-      - name: Clone laminardb monorepo
-        run: git clone --depth 1 https://github.com/laminardb/laminardb.git laminardb
+      - uses: ./.github/actions/clone-core
       - name: Build sdist
         uses: PyO3/maturin-action@v1
         with:
           maturin-version: "1.7.8"
           command: sdist
           args: --out dist
+      - name: Check that the sdist resolves on its own
+        run: |
+          mkdir "$RUNNER_TEMP/sdist"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/sdist" --strip-components 1
+          cargo metadata --locked --format-version 1 --manifest-path "$RUNNER_TEMP/sdist/Cargo.toml" > /dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: sdist

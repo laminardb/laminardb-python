@@ -8,7 +8,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
 
 jobs:
   lint-rust:
@@ -16,8 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Clone laminardb monorepo
-        run: git clone --depth 1 https://github.com/laminardb/laminardb.git laminardb
+      - uses: ./.github/actions/clone-core
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libclang-dev zlib1g-dev libcurl4-openssl-dev libsasl2-dev
       - uses: dtolnay/rust-toolchain@stable
@@ -25,7 +23,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
 
   test:
     name: Test (Python ${{ matrix.python-version }})
@@ -36,8 +34,7 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      - name: Clone laminardb monorepo
-        run: git clone --depth 1 https://github.com/laminardb/laminardb.git laminardb
+      - uses: ./.github/actions/clone-core
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libclang-dev zlib1g-dev libcurl4-openssl-dev libsasl2-dev
       - uses: dtolnay/rust-toolchain@stable
@@ -51,7 +48,7 @@ jobs:
           source .venv/bin/activate
           python -m pip install --upgrade pip
           pip install maturin
-          maturin develop --extras dev
+          maturin develop --locked --extras dev
       - name: Run tests
         run: |
           source .venv/bin/activate
@@ -62,8 +59,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Clone laminardb monorepo
-        run: git clone --depth 1 https://github.com/laminardb/laminardb.git laminardb
+      - uses: ./.github/actions/clone-core
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libclang-dev zlib1g-dev libcurl4-openssl-dev libsasl2-dev
       - uses: dtolnay/rust-toolchain@stable
@@ -77,5 +73,5 @@ jobs:
           source .venv/bin/activate
           python -m pip install --upgrade pip
           pip install maturin
-          maturin develop --extras dev
+          maturin develop --locked --extras dev
           mypy python/laminardb --strict

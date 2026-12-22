@@ -1,56 +1,33 @@
-"""LaminarDB Python bindings — streaming SQL database.
+"""Python bindings for the LaminarDB streaming SQL database.
 
-LaminarDB is a streaming SQL database that supports real-time data
-ingestion, SQL queries, and continuous query subscriptions.
-
-Key classes:
-    Connection      Manage database connections and operations.
-    Writer          Streaming writer for batched inserts.
-    QueryResult     SQL query results with multi-format export.
-    Subscription    Synchronous continuous query subscription.
-    AsyncSubscription  Asynchronous continuous query subscription.
-    StreamSubscription  Synchronous named-stream subscription.
-    AsyncStreamSubscription  Asynchronous named-stream subscription.
-    SubscriptionFrame  Named-stream data or checkpoint-barrier frame.
-    CallbackSubscription  Push-based subscription with callbacks.
-    MaterializedView  High-level wrapper for named streams.
-    Schema          Convenience wrapper around PyArrow Schema.
-    ChangeEvent     A batch of change rows from a subscription.
-    ChangeRow       A single row from a change stream.
-
-Functions:
-    open(path)      Open a LaminarDB database (currently in-memory).
-    connect(uri)    Open a LaminarDB database (URI reserved for future use).
-    sql(query)      Execute SQL on the default connection.
-    execute(query)  Execute SQL on the default connection.
-
-Exceptions:
-    LaminarError        Base exception for all LaminarDB errors.
-    ConnectionError     Connection lifecycle errors.
-    QueryError          SQL query failures.
-    IngestionError      Data insertion failures.
-    SchemaError         Schema operation failures.
-    SubscriptionError   Subscription failures.
-    StreamError         Stream/materialized view failures.
-    CheckpointError     Checkpoint failures.
-    ConnectorError      Connector failures.
+Open a database with ``laminardb.open()``; ``Connection`` holds the rest of the API. Every error is
+a ``LaminarError`` with a numeric ``code`` from ``laminardb.codes``.
 """
 
 import threading
 
 from laminardb._laminardb import (
+    AiConfig,
+    AiModel,
+    AiProvider,
     AsyncStreamSubscription,
     AsyncSubscription,
     CallbackSubscription,
     CheckpointError,
     CheckpointResult,
+    CheckpointStats,
+    CommittedQueryResult,
     Connection,
     ConnectionError,
     ConnectorError,
+    ConnectorInfo,
+    ConnectorOption,
     ExecuteResult,
     IngestionError,
     LaminarConfig,
     LaminarError,
+    MaterializedViewInfo,
+    MigratedObject,
     PipelineEdge,
     PipelineMetrics,
     PipelineNode,
@@ -58,6 +35,7 @@ from laminardb._laminardb import (
     QueryError,
     QueryInfo,
     QueryResult,
+    RestartPolicy,
     SchemaError,
     SinkInfo,
     SourceInfo,
@@ -69,6 +47,9 @@ from laminardb._laminardb import (
     Subscription,
     SubscriptionError,
     SubscriptionFrame,
+    TopologyDeclaration,
+    TopologyMigrationNotStartedError,
+    TopologyMigrationReceipt,
     Writer,
     __version__,
     codes,
@@ -97,9 +78,7 @@ def _get_default() -> Connection:
     """Get or create the default in-memory connection.
 
     Thread-safe: the lock serialises both creation and retrieval so
-    that callers always receive a valid, open connection.  The
-    underlying Rust ``Connection`` is also internally mutex-protected,
-    so concurrent *use* from multiple threads is safe.
+    that callers always receive a valid, open connection.
     """
     global _default_connection
     with _default_lock:
@@ -157,11 +136,17 @@ __all__ = [
     "mv",
     # Core classes
     "CheckpointResult",
+    "CheckpointStats",
     "Connection",
     "ExecuteResult",
     "LaminarConfig",
+    "RestartPolicy",
+    "AiConfig",
+    "AiModel",
+    "AiProvider",
     "Writer",
     "QueryResult",
+    "CommittedQueryResult",
     "Subscription",
     "AsyncSubscription",
     "StreamSubscription",
@@ -180,10 +165,16 @@ __all__ = [
     "SinkInfo",
     "StreamInfo",
     "QueryInfo",
+    "MaterializedViewInfo",
+    "ConnectorInfo",
+    "ConnectorOption",
     # Pipeline topology
     "PipelineNode",
     "PipelineEdge",
     "PipelineTopology",
+    "TopologyDeclaration",
+    "TopologyMigrationReceipt",
+    "MigratedObject",
     # Pipeline metrics
     "PipelineMetrics",
     "SourceMetrics",
@@ -196,6 +187,7 @@ __all__ = [
     "SchemaError",
     "SubscriptionError",
     "StreamError",
+    "TopologyMigrationNotStartedError",
     "CheckpointError",
     "ConnectorError",
 ]

@@ -29,7 +29,6 @@ import laminardb
 from laminardb import ChangeEvent
 import time
 import random
-import math
 import tempfile
 from datetime import datetime
 from collections import deque
@@ -97,7 +96,7 @@ def main():
     # Checkpointing persists window state and source offsets to disk.
     # On restart, the streaming pipeline can resume from where it left off.
     checkpoint_dir = Path(tempfile.mkdtemp(prefix="laminardb_risk_"))
-    config = laminardb.Config(
+    config = laminardb.LaminarConfig(
         checkpoint_interval_ms=5000,       # Checkpoint every 5 seconds
         storage_dir=str(checkpoint_dir),   # Where to write checkpoint files
     )
@@ -679,6 +678,8 @@ def main():
     except laminardb.LaminarError as e:
         log(f"  Checkpoint result: {e}")
 
+    t1.cancel()
+    t2.cancel()
     db.close()
     log("\n[green][+] Risk engine shut down cleanly.[/]")
 

@@ -1,64 +1,41 @@
-//! Synchronous `Subscription` class for continuous queries.
-//!
-//! Wraps `laminar_db::api::QueryStream` as a Python iterator.
+//! Synchronous readers of a running query: `Subscription` and the iterator of
+//! `Connection.stream()`.
 
-use parking_lot::Mutex;
-use pyo3::exceptions::PyStopIteration;
 use pyo3::prelude::*;
 
-use crate::error::IntoPyResult;
+use crate::async_support::block_on;
 use crate::query::QueryResult;
+use crate::reader::{Reader, RunningQuery};
 
-/// A synchronous subscription to a continuous query.
-#[pyclass(name = "Subscription")]
+/// The result batches of one query, read as they are produced.
+#[pyclass(name = "Subscription", frozen)]
 pub struct Subscription {
-    inner: Mutex<Option<laminar_db::api::QueryStream>>,
+    reader: Reader<RunningQuery>,
 }
-
-unsafe impl Send for Subscription {}
-unsafe impl Sync for Subscription {}
 
 #[pymethods]
 impl Subscription {
     /// Whether the subscription is still active.
     #[getter]
     fn is_active(&self) -> bool {
-        let guard = self.inner.lock();
-        guard.as_ref().is_some_and(|s| s.is_active())
+        self.reader.is_active()
     }
 
     /// Cancel the subscription.
-    fn cancel(&self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| {
-            let mut guard = self.inner.lock();
-            if let Some(stream) = guard.as_mut() {
-                stream.cancel();
-            }
-            Ok(())
-        })
+    fn cancel(&self) {
+        self.reader.cancel();
     }
 
     /// Non-blocking poll for the next result.
     fn try_next(&self, py: Python<'_>) -> PyResult<Option<QueryResult>> {
-        py.detach(|| {
-            let _rt = crate::async_support::runtime().enter();
-            let mut guard = self.inner.lock();
-            match guard.as_mut() {
-                Some(stream) => match stream.try_next().into_pyresult()? {
-                    Some(batch) => Ok(Some(QueryResult::from_batch(batch))),
-                    None => Ok(None),
-                },
-                None => Ok(None),
-            }
-        })
+        py.detach(|| self.reader.try_next())
     }
 
-    fn __repr__(&self) -> String {
-        let guard = self.inner.lock();
-        match guard.as_ref() {
-            Some(s) if s.is_active() => "Subscription(active)".to_owned(),
-            Some(_) => "Subscription(finished)".to_owned(),
-            None => "Subscription(cancelled)".to_owned(),
+    fn __repr__(&self) -> &'static str {
+        if self.is_active() {
+            "Subscription(active)"
+        } else {
+            "Subscription(finished)"
         }
     }
 
@@ -66,18 +43,8 @@ impl Subscription {
         slf
     }
 
-    fn __next__(&self, py: Python<'_>) -> PyResult<QueryResult> {
-        py.detach(|| {
-            let _rt = crate::async_support::runtime().enter();
-            let mut guard = self.inner.lock();
-            match guard.as_mut() {
-                Some(stream) if stream.is_active() => match stream.next().into_pyresult()? {
-                    Some(batch) => Ok(QueryResult::from_batch(batch)),
-                    None => Err(PyStopIteration::new_err(())),
-                },
-                _ => Err(PyStopIteration::new_err(())),
-            }
-        })
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<QueryResult>> {
+        block_on(py, self.reader.next())
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -86,27 +53,68 @@ impl Subscription {
 
     fn __exit__(
         &self,
-        py: Python<'_>,
-        _exc_type: Option<&Bound<'_, PyAny>>,
-        _exc_val: Option<&Bound<'_, PyAny>>,
-        _exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<bool> {
-        self.cancel(py)?;
-        Ok(false)
-    }
-
-    fn __del__(&self) {
-        let mut guard = self.inner.lock();
-        if let Some(stream) = guard.as_mut() {
-            stream.cancel();
-        }
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_val: &Bound<'_, PyAny>,
+        _exc_tb: &Bound<'_, PyAny>,
+    ) -> bool {
+        self.cancel();
+        false
     }
 }
 
 impl Subscription {
-    pub fn from_core(stream: laminar_db::api::QueryStream) -> Self {
+    pub fn new(query: RunningQuery) -> Self {
         Self {
-            inner: Mutex::new(Some(stream)),
+            reader: Reader::new(query),
+        }
+    }
+}
+
+/// The iterator of `Connection.stream()`.
+#[pyclass(name = "_QueryStreamIter", frozen)]
+pub struct QueryStreamIter {
+    reader: Reader<RunningQuery>,
+}
+
+#[pymethods]
+impl QueryStreamIter {
+    /// Non-blocking poll for the next result batch.
+    fn try_next(&self, py: Python<'_>) -> PyResult<Option<QueryResult>> {
+        py.detach(|| self.reader.try_next())
+    }
+
+    /// Whether the stream is still active.
+    #[getter]
+    fn is_active(&self) -> bool {
+        self.reader.is_active()
+    }
+
+    /// Cancel the stream.
+    fn cancel(&self) {
+        self.reader.cancel();
+    }
+
+    fn __repr__(&self) -> &'static str {
+        if self.is_active() {
+            "QueryStream(active)"
+        } else {
+            "QueryStream(finished)"
+        }
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<QueryResult>> {
+        block_on(py, self.reader.next())
+    }
+}
+
+impl QueryStreamIter {
+    pub fn new(query: RunningQuery) -> Self {
+        Self {
+            reader: Reader::new(query),
         }
     }
 }

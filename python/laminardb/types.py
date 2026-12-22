@@ -149,7 +149,8 @@ class ChangeRow(Mapping[str, Any]):
 class ChangeEvent:
     """A batch of change rows from a subscription.
 
-    Wraps a QueryResult and lazily materializes rows as ChangeRow objects.
+    Rows of an aggregating materialized view carry a ``__weight``; a negative one makes the row a
+    ``"Delete"``. Every other row has the event's ``op``.
     """
 
     def __init__(self, query_result: Any, op: str = "Insert") -> None:
@@ -159,14 +160,10 @@ class ChangeEvent:
 
     def _materialize(self) -> list[ChangeRow]:
         if self._rows is None:
-            dicts = self._result.to_dicts()
-            columns = list(dicts.keys())
-            n_rows = len(next(iter(dicts.values()))) if columns else 0
-            rows: list[ChangeRow] = []
-            for i in range(n_rows):
-                row_dict = {col: dicts[col][i] for col in columns}
-                rows.append(ChangeRow(op=self._op, data=row_dict))
-            self._rows = rows
+            self._rows = [
+                ChangeRow(op="Delete" if row.get("__weight", 0) < 0 else self._op, data=row)
+                for row in self._result.to_arrow().to_pylist()
+            ]
         return self._rows
 
     def __iter__(self) -> Iterator[ChangeRow]:
@@ -219,10 +216,7 @@ class MaterializedView:
         return self._sql
 
     def query(self, where: str = "") -> Any:
-        """Query the materialized view.
-
-        Re-executes the stream's SQL definition as a snapshot query
-        against the current source data.
+        """Query the view's rows, or re-run a stream's SQL as a batch query.
 
         Args:
             where: Optional WHERE clause (without the WHERE keyword).

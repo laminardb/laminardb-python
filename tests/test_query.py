@@ -155,3 +155,17 @@ class TestQueryErrors:
     def test_nonexistent_table(self, conn):
         with pytest.raises(laminardb.LaminarError):
             conn.query("SELECT * FROM nonexistent")
+
+
+def test_rows_keep_columns_that_share_a_name():
+    with laminardb.open("duplicates") as conn:
+        result = conn.query("SELECT * FROM (VALUES (1)) AS a(id) CROSS JOIN (VALUES (2)) AS b(id)")
+        assert result.fetchall() == list(result) == [(1, 2)]
+        assert result.fetchone() == (1, 2)
+
+
+@requires_pyarrow
+def test_arrow_stream_without_a_requested_schema():
+    with laminardb.open("capsule") as conn:
+        result = conn.query("SELECT * FROM (VALUES (1), (2)) AS t(id)")
+        assert "arrow_array_stream" in repr(result.__arrow_c_stream__())

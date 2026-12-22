@@ -1,81 +1,53 @@
-//! Named-stream subscription bindings for the framed LaminarDB subscription API.
+//! Subscriptions to a named stream or materialized view.
 //!
-//! The v0.30 core emits both data batches and durable checkpoint barriers. The
-//! frame methods expose that protocol directly. Existing batch-only methods and
-//! iterator behavior remain as conveniences and skip barrier frames.
+//! The core delivers data batches and checkpoint barriers. The frame methods return both; the batch
+//! methods and iteration skip barriers.
 
+use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use parking_lot::Mutex;
-use pyo3::exceptions::{PyStopAsyncIteration, PyStopIteration};
+use arrow_schema::SchemaRef;
+use laminar_db::api::ApiError;
+use laminar_db::subscription::{PortalFrame, SubscriptionPortal};
+use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration};
 use pyo3::prelude::*;
-use pyo3_arrow::PySchema;
+use pyo3_async_runtimes::tokio::future_into_py;
 
-use crate::async_support::{SyncCell, runtime};
+use crate::async_support::block_on;
+use crate::connection::PyConnection;
+use crate::conversion::schema_to_pyarrow;
 use crate::error::IntoPyResult;
 use crate::query::QueryResult;
-
-type CoreFrame = laminar_db::api::ArrowSubscriptionFrame;
-type CoreSubscription = laminar_db::api::ArrowSubscription;
+use crate::reader::Reader;
 
 /// A data or durable-progress frame from a named stream subscription.
-#[pyclass(name = "SubscriptionFrame", frozen)]
+#[pyclass(name = "SubscriptionFrame", frozen, get_all)]
 pub struct SubscriptionFrame {
+    /// `"batch"` for rows or `"barrier"` for durable progress.
     kind: &'static str,
+    /// Delivery sequence within this subscription.
     sequence: u64,
+    /// Rows of a batch frame.
     batch: Option<QueryResult>,
+    /// Checkpoint epoch of a barrier frame.
     epoch: Option<u64>,
+    /// Checkpoint identifier of a barrier frame.
     checkpoint_id: Option<u64>,
+    /// Last sequence a barrier frame's checkpoint covers.
     through_sequence: Option<u64>,
 }
 
 #[pymethods]
 impl SubscriptionFrame {
-    /// `"batch"` for rows or `"barrier"` for durable progress.
-    #[getter]
-    fn kind(&self) -> &'static str {
-        self.kind
-    }
-
-    /// Portal-local delivery sequence; it is not durable or cluster-global.
-    #[getter]
-    fn sequence(&self) -> u64 {
-        self.sequence
-    }
-
-    /// Rows carried by a batch frame, otherwise `None`.
-    #[getter]
-    fn batch(&self) -> Option<QueryResult> {
-        self.batch.clone()
-    }
-
-    /// Checkpoint epoch for a barrier frame, otherwise `None`.
-    #[getter]
-    fn epoch(&self) -> Option<u64> {
-        self.epoch
-    }
-
-    /// Checkpoint identifier for a barrier frame, otherwise `None`.
-    #[getter]
-    fn checkpoint_id(&self) -> Option<u64> {
-        self.checkpoint_id
-    }
-
-    /// Local-log cut represented by a barrier frame, otherwise `None`.
-    #[getter]
-    fn through_sequence(&self) -> Option<u64> {
-        self.through_sequence
-    }
-
     #[getter]
     fn is_batch(&self) -> bool {
-        self.kind == "batch"
+        self.batch.is_some()
     }
 
     #[getter]
     fn is_barrier(&self) -> bool {
-        self.kind == "barrier"
+        self.batch.is_none()
     }
 
     fn __repr__(&self) -> String {
@@ -83,7 +55,7 @@ impl SubscriptionFrame {
             Some(batch) => format!(
                 "SubscriptionFrame(kind='batch', sequence={}, rows={})",
                 self.sequence,
-                batch.row_count()
+                batch.num_rows()
             ),
             None => format!(
                 "SubscriptionFrame(kind='barrier', sequence={}, epoch={}, checkpoint_id={}, through_sequence={})",
@@ -97,170 +69,133 @@ impl SubscriptionFrame {
 }
 
 impl SubscriptionFrame {
-    fn from_core(frame: CoreFrame) -> Self {
+    pub fn from_core(frame: PortalFrame) -> PyResult<Self> {
         match frame {
-            CoreFrame::Batch {
+            PortalFrame::Batch {
                 batch,
                 sequence,
                 lease,
-            } => Self {
+            } => Ok(Self {
                 kind: "batch",
                 sequence,
                 batch: Some(QueryResult::from_subscription_batch(batch, lease)),
                 epoch: None,
                 checkpoint_id: None,
                 through_sequence: None,
-            },
-            CoreFrame::Barrier {
+            }),
+            PortalFrame::Barrier {
                 sequence,
                 epoch,
                 checkpoint_id,
                 through_sequence,
-            } => Self {
+            } => Ok(Self {
                 kind: "barrier",
                 sequence,
                 batch: None,
                 epoch: Some(epoch),
                 checkpoint_id: Some(checkpoint_id),
                 through_sequence: Some(through_sequence),
-            },
+            }),
+            PortalFrame::Lagged(skipped) => Err(ApiError::subscription(format!(
+                "subscription fell behind by {skipped} entries"
+            )))
+            .into_pyresult(),
+            PortalFrame::Error { message } => Err(ApiError::subscription(message)).into_pyresult(),
         }
     }
 }
 
-fn frame_batch(frame: CoreFrame) -> Option<QueryResult> {
-    match frame {
-        CoreFrame::Batch { batch, lease, .. } => {
-            Some(QueryResult::from_subscription_batch(batch, lease))
-        }
-        CoreFrame::Barrier { .. } => None,
-    }
+/// A subscription's reader and the schema of its rows.
+pub struct StreamReader {
+    frames: Reader<SubscriptionPortal>,
+    schema: SchemaRef,
+    /// Dropping the last reference to a connection stops the pipeline that feeds this reader.
+    _connection: Py<PyConnection>,
 }
 
-fn next_batch(
-    sub: &mut CoreSubscription,
-) -> Result<Option<QueryResult>, laminar_db::api::ApiError> {
-    loop {
-        let Some(frame) = sub.next_frame()? else {
-            return Ok(None);
-        };
-        if let Some(batch) = frame_batch(frame) {
-            return Ok(Some(batch));
+impl StreamReader {
+    pub fn new(portal: SubscriptionPortal, connection: Py<PyConnection>) -> Self {
+        Self {
+            schema: portal.schema(),
+            frames: Reader::new(portal),
+            _connection: connection,
         }
     }
-}
 
-async fn next_batch_async(
-    sub: &mut CoreSubscription,
-) -> Result<Option<QueryResult>, laminar_db::api::ApiError> {
-    loop {
-        let Some(frame) = sub.next_frame_async().await? else {
-            return Ok(None);
-        };
-        if let Some(batch) = frame_batch(frame) {
-            return Ok(Some(batch));
+    pub async fn next_batch(&self) -> PyResult<Option<QueryResult>> {
+        while let Some(frame) = self.frames.next().await? {
+            if frame.batch.is_some() {
+                return Ok(frame.batch);
+            }
         }
+        Ok(None)
     }
-}
 
-fn try_next_batch(
-    sub: &mut CoreSubscription,
-) -> Result<Option<QueryResult>, laminar_db::api::ApiError> {
-    loop {
-        let Some(frame) = sub.try_next_frame()? else {
-            return Ok(None);
-        };
-        if let Some(batch) = frame_batch(frame) {
-            return Ok(Some(batch));
+    pub fn is_active(&self) -> bool {
+        self.frames.is_active()
+    }
+
+    pub fn cancel(&self) {
+        self.frames.cancel();
+    }
+
+    fn try_next_batch(&self) -> PyResult<Option<QueryResult>> {
+        while let Some(frame) = self.frames.try_next()? {
+            if frame.batch.is_some() {
+                return Ok(frame.batch);
+            }
         }
+        Ok(None)
     }
-}
 
-fn next_frame_timeout(
-    sub: &mut CoreSubscription,
-    timeout: Duration,
-) -> Result<Option<CoreFrame>, laminar_db::api::ApiError> {
-    runtime().block_on(async {
-        tokio::time::timeout(timeout, sub.next_frame_async())
-            .await
-            .unwrap_or_else(|_| Err(laminar_db::api::ApiError::subscription_timeout()))
-    })
-}
+    fn schema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        if self.frames.is_cancelled() {
+            return Err(PyRuntimeError::new_err("subscription has been cancelled"));
+        }
+        schema_to_pyarrow(py, &self.schema)
+    }
 
-fn next_batch_timeout(
-    sub: &mut CoreSubscription,
-    timeout: Duration,
-) -> Result<Option<QueryResult>, laminar_db::api::ApiError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let Some(frame) = next_frame_timeout(sub, remaining)? else {
-            return Ok(None);
-        };
-        if let Some(batch) = frame_batch(frame) {
-            return Ok(Some(batch));
+    fn state(&self) -> &'static str {
+        if self.frames.is_cancelled() {
+            "cancelled"
+        } else if self.is_active() {
+            "active"
+        } else {
+            "finished"
         }
     }
 }
 
-/// A synchronous subscription to a named stream.
-#[pyclass(name = "StreamSubscription")]
+async fn within<T>(
+    timeout_ms: u64,
+    read: impl Future<Output = PyResult<Option<T>>>,
+) -> PyResult<Option<T>> {
+    tokio::time::timeout(Duration::from_millis(timeout_ms), read)
+        .await
+        .unwrap_or_else(|_| Err(ApiError::subscription_timeout()).into_pyresult())
+}
+
+/// A synchronous subscription to a named stream or materialized view.
+#[pyclass(name = "StreamSubscription", frozen)]
 pub struct StreamSubscription {
-    inner: Mutex<Option<CoreSubscription>>,
+    reader: StreamReader,
 }
-
-// SAFETY: CoreSubscription is Send and all shared access is serialized.
-unsafe impl Send for StreamSubscription {}
-unsafe impl Sync for StreamSubscription {}
 
 #[pymethods]
 impl StreamSubscription {
     #[getter]
     fn is_active(&self) -> bool {
-        let guard = self.inner.lock();
-        guard.as_ref().is_some_and(CoreSubscription::is_active)
+        self.reader.is_active()
     }
 
     #[getter]
     fn schema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let guard = self.inner.lock();
-        match guard.as_ref() {
-            Some(sub) => {
-                let obj = PySchema::from(sub.schema()).into_pyarrow(py)?;
-                Ok(obj.into_pyobject(py)?.into_any().unbind())
-            }
-            None => Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "StreamSubscription has been cancelled",
-            )),
-        }
+        self.reader.schema(py)
     }
 
     /// Blocking wait for the next data or checkpoint frame.
     fn next_frame(&self, py: Python<'_>) -> PyResult<Option<SubscriptionFrame>> {
-        py.detach(|| {
-            let mut guard = self.inner.lock();
-            match guard.as_mut() {
-                Some(sub) => Ok(sub
-                    .next_frame()
-                    .into_pyresult()?
-                    .map(SubscriptionFrame::from_core)),
-                None => Ok(None),
-            }
-        })
-    }
-
-    /// Non-blocking poll for the next data or checkpoint frame.
-    fn try_next_frame(&self, py: Python<'_>) -> PyResult<Option<SubscriptionFrame>> {
-        py.detach(|| {
-            let mut guard = self.inner.lock();
-            match guard.as_mut() {
-                Some(sub) => Ok(sub
-                    .try_next_frame()
-                    .into_pyresult()?
-                    .map(SubscriptionFrame::from_core)),
-                None => Ok(None),
-            }
-        })
+        block_on(py, self.reader.frames.next())
     }
 
     /// Wait for a frame for at most `timeout_ms` milliseconds.
@@ -269,78 +204,43 @@ impl StreamSubscription {
         py: Python<'_>,
         timeout_ms: u64,
     ) -> PyResult<Option<SubscriptionFrame>> {
-        py.detach(|| {
-            let mut guard = self.inner.lock();
-            match guard.as_mut() {
-                Some(sub) => Ok(next_frame_timeout(sub, Duration::from_millis(timeout_ms))
-                    .into_pyresult()?
-                    .map(SubscriptionFrame::from_core)),
-                None => Ok(None),
-            }
-        })
+        block_on(py, within(timeout_ms, self.reader.frames.next()))
+    }
+
+    /// Non-blocking poll for the next data or checkpoint frame.
+    fn try_next_frame(&self, py: Python<'_>) -> PyResult<Option<SubscriptionFrame>> {
+        py.detach(|| self.reader.frames.try_next())
     }
 
     /// Blocking wait for the next data batch, skipping barrier frames.
     fn next(&self, py: Python<'_>) -> PyResult<Option<QueryResult>> {
-        py.detach(|| {
-            let mut guard = self.inner.lock();
-            match guard.as_mut() {
-                Some(sub) => next_batch(sub).into_pyresult(),
-                None => Ok(None),
-            }
-        })
+        block_on(py, self.reader.next_batch())
     }
 
-    /// Wait for a data batch for at most `timeout_ms`, skipping barriers.
+    /// Wait for a data batch for at most `timeout_ms` milliseconds, skipping barrier frames.
     fn next_timeout(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<Option<QueryResult>> {
-        py.detach(|| {
-            let mut guard = self.inner.lock();
-            match guard.as_mut() {
-                Some(sub) => {
-                    next_batch_timeout(sub, Duration::from_millis(timeout_ms)).into_pyresult()
-                }
-                None => Ok(None),
-            }
-        })
+        block_on(py, within(timeout_ms, self.reader.next_batch()))
     }
 
-    /// Non-blocking poll for the next data batch, skipping barriers.
+    /// Non-blocking poll for the next data batch, skipping barrier frames.
     fn try_next(&self, py: Python<'_>) -> PyResult<Option<QueryResult>> {
-        py.detach(|| {
-            let mut guard = self.inner.lock();
-            match guard.as_mut() {
-                Some(sub) => try_next_batch(sub).into_pyresult(),
-                None => Ok(None),
-            }
-        })
+        py.detach(|| self.reader.try_next_batch())
     }
 
-    fn cancel(&self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| {
-            let mut guard = self.inner.lock();
-            if let Some(sub) = guard.as_mut() {
-                sub.cancel();
-            }
-            guard.take();
-            Ok(())
-        })
+    fn cancel(&self) {
+        self.reader.cancel();
     }
 
     fn __repr__(&self) -> String {
-        let guard = self.inner.lock();
-        match guard.as_ref() {
-            Some(sub) if sub.is_active() => "StreamSubscription(active)".to_owned(),
-            Some(_) => "StreamSubscription(finished)".to_owned(),
-            None => "StreamSubscription(cancelled)".to_owned(),
-        }
+        format!("StreamSubscription({})", self.reader.state())
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 
-    fn __next__(&self, py: Python<'_>) -> PyResult<QueryResult> {
-        self.next(py)?.ok_or_else(|| PyStopIteration::new_err(()))
+    fn __next__(&self, py: Python<'_>) -> PyResult<Option<QueryResult>> {
+        self.next(py)
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -349,145 +249,71 @@ impl StreamSubscription {
 
     fn __exit__(
         &self,
-        py: Python<'_>,
-        _exc_type: Option<&Bound<'_, PyAny>>,
-        _exc_val: Option<&Bound<'_, PyAny>>,
-        _exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<bool> {
-        self.cancel(py)?;
-        Ok(false)
-    }
-
-    fn __del__(&self) {
-        let mut guard = self.inner.lock();
-        if let Some(sub) = guard.as_mut() {
-            sub.cancel();
-        }
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_val: &Bound<'_, PyAny>,
+        _exc_tb: &Bound<'_, PyAny>,
+    ) -> bool {
+        self.cancel();
+        false
     }
 }
 
 impl StreamSubscription {
-    pub fn from_core(sub: CoreSubscription) -> Self {
-        Self {
-            inner: Mutex::new(Some(sub)),
-        }
+    pub fn new(reader: StreamReader) -> Self {
+        Self { reader }
     }
 }
 
-/// An asynchronous subscription to a named stream.
-#[pyclass(name = "AsyncStreamSubscription")]
+/// An asynchronous subscription to a named stream or materialized view.
+#[pyclass(name = "AsyncStreamSubscription", frozen)]
 pub struct AsyncStreamSubscription {
-    inner: Arc<SyncCell<CoreSubscription>>,
+    reader: Arc<StreamReader>,
 }
 
 #[pymethods]
 impl AsyncStreamSubscription {
     #[getter]
     fn is_active(&self) -> bool {
-        let guard = self.inner.0.lock();
-        guard.as_ref().is_some_and(CoreSubscription::is_active)
+        self.reader.is_active()
     }
 
     #[getter]
     fn schema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let guard = self.inner.0.lock();
-        match guard.as_ref() {
-            Some(sub) => {
-                let obj = PySchema::from(sub.schema()).into_pyarrow(py)?;
-                Ok(obj.into_pyobject(py)?.into_any().unbind())
-            }
-            None => Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "AsyncStreamSubscription has been cancelled",
-            )),
-        }
+        self.reader.schema(py)
     }
 
     /// Await the next data or checkpoint frame.
     fn next_frame<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let cell = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let result = tokio::task::spawn_blocking(move || {
-                let mut guard = cell.0.lock();
-                match guard.as_mut() {
-                    Some(sub) => {
-                        futures::executor::block_on(sub.next_frame_async()).into_pyresult()
-                    }
-                    None => Ok(None),
-                }
-            })
-            .await
-            .map_err(join_error)??;
-            Ok(result.map(SubscriptionFrame::from_core))
-        })
+        let reader = Arc::clone(&self.reader);
+        future_into_py(py, async move { reader.frames.next().await })
     }
 
     /// Non-blocking poll for the next data or checkpoint frame.
     fn try_next_frame(&self, py: Python<'_>) -> PyResult<Option<SubscriptionFrame>> {
-        py.detach(|| {
-            let mut guard = self.inner.0.lock();
-            match guard.as_mut() {
-                Some(sub) => Ok(sub
-                    .try_next_frame()
-                    .into_pyresult()?
-                    .map(SubscriptionFrame::from_core)),
-                None => Ok(None),
-            }
-        })
+        py.detach(|| self.reader.frames.try_next())
     }
 
-    /// Blocking compatibility method returning only the next data batch.
+    /// Blocking wait for the next data batch, skipping barrier frames.
     fn next(&self, py: Python<'_>) -> PyResult<Option<QueryResult>> {
-        py.detach(|| {
-            let mut guard = self.inner.0.lock();
-            match guard.as_mut() {
-                Some(sub) => next_batch(sub).into_pyresult(),
-                None => Ok(None),
-            }
-        })
+        block_on(py, self.reader.next_batch())
     }
 
-    /// Blocking compatibility timeout returning only a data batch.
+    /// Blocking wait for a data batch for at most `timeout_ms` milliseconds.
     fn next_timeout(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<Option<QueryResult>> {
-        py.detach(|| {
-            let mut guard = self.inner.0.lock();
-            match guard.as_mut() {
-                Some(sub) => {
-                    next_batch_timeout(sub, Duration::from_millis(timeout_ms)).into_pyresult()
-                }
-                None => Ok(None),
-            }
-        })
+        block_on(py, within(timeout_ms, self.reader.next_batch()))
     }
 
-    /// Non-blocking compatibility poll returning only a data batch.
+    /// Non-blocking poll for the next data batch, skipping barrier frames.
     fn try_next(&self, py: Python<'_>) -> PyResult<Option<QueryResult>> {
-        py.detach(|| {
-            let mut guard = self.inner.0.lock();
-            match guard.as_mut() {
-                Some(sub) => try_next_batch(sub).into_pyresult(),
-                None => Ok(None),
-            }
-        })
+        py.detach(|| self.reader.try_next_batch())
     }
 
-    fn cancel(&self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| {
-            let mut guard = self.inner.0.lock();
-            if let Some(sub) = guard.as_mut() {
-                sub.cancel();
-            }
-            guard.take();
-            Ok(())
-        })
+    fn cancel(&self) {
+        self.reader.cancel();
     }
 
     fn __repr__(&self) -> String {
-        let guard = self.inner.0.lock();
-        match guard.as_ref() {
-            Some(sub) if sub.is_active() => "AsyncStreamSubscription(active)".to_owned(),
-            Some(_) => "AsyncStreamSubscription(finished)".to_owned(),
-            None => "AsyncStreamSubscription(cancelled)".to_owned(),
-        }
+        format!("AsyncStreamSubscription({})", self.reader.state())
     }
 
     fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -495,23 +321,12 @@ impl AsyncStreamSubscription {
     }
 
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        if !self.is_active() {
-            return Err(PyStopAsyncIteration::new_err(()));
-        }
-
-        let cell = Arc::clone(&self.inner);
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let result = tokio::task::spawn_blocking(move || {
-                let mut guard = cell.0.lock();
-                match guard.as_mut() {
-                    Some(sub) => futures::executor::block_on(next_batch_async(sub)).into_pyresult(),
-                    None => Ok(None),
-                }
-            })
-            .await
-            .map_err(join_error)??;
-
-            result.ok_or_else(|| PyStopAsyncIteration::new_err(()))
+        let reader = Arc::clone(&self.reader);
+        future_into_py(py, async move {
+            reader
+                .next_batch()
+                .await?
+                .ok_or_else(|| PyStopAsyncIteration::new_err(()))
         })
     }
 
@@ -521,47 +336,34 @@ impl AsyncStreamSubscription {
 
     fn __exit__(
         &self,
-        py: Python<'_>,
-        _exc_type: Option<&Bound<'_, PyAny>>,
-        _exc_val: Option<&Bound<'_, PyAny>>,
-        _exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<bool> {
-        self.cancel(py)?;
-        Ok(false)
+        _exc_type: &Bound<'_, PyAny>,
+        _exc_val: &Bound<'_, PyAny>,
+        _exc_tb: &Bound<'_, PyAny>,
+    ) -> bool {
+        self.cancel();
+        false
     }
 
     fn __aenter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-        let obj: Py<PyAny> = slf.into_any();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move { Ok(obj) })
+        future_into_py(py, async move { Ok(slf) })
     }
 
     fn __aexit__<'py>(
         &self,
         py: Python<'py>,
-        _exc_type: Option<&Bound<'py, PyAny>>,
-        _exc_val: Option<&Bound<'py, PyAny>>,
-        _exc_tb: Option<&Bound<'py, PyAny>>,
+        _exc_type: &Bound<'py, PyAny>,
+        _exc_val: &Bound<'py, PyAny>,
+        _exc_tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.cancel(py)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async { Ok(false) })
-    }
-
-    fn __del__(&self) {
-        let mut guard = self.inner.0.lock();
-        if let Some(sub) = guard.as_mut() {
-            sub.cancel();
-        }
+        self.cancel();
+        future_into_py(py, async { Ok(false) })
     }
 }
 
 impl AsyncStreamSubscription {
-    pub fn from_core(sub: CoreSubscription) -> Self {
+    pub fn new(reader: StreamReader) -> Self {
         Self {
-            inner: Arc::new(SyncCell(Mutex::new(Some(sub)))),
+            reader: Arc::new(reader),
         }
     }
-}
-
-fn join_error(error: tokio::task::JoinError) -> PyErr {
-    pyo3::exceptions::PyRuntimeError::new_err(format!("Task join error: {error}"))
 }

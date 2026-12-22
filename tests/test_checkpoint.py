@@ -15,6 +15,9 @@ class TestCheckpointDisabled:
     def test_is_checkpoint_enabled_false(self, db):
         assert db.is_checkpoint_enabled is False
 
+    def test_stats_are_absent_without_checkpoints(self, db):
+        assert db.checkpoint_stats() is None
+
 
 class TestCheckpointEnabled:
     """Tests for checkpoint operations when checkpointing is enabled."""
@@ -62,6 +65,18 @@ class TestCheckpointEnabled:
         r1 = ckpt_db.checkpoint()
         r2 = ckpt_db.checkpoint()
         assert r2.checkpoint_id > r1.checkpoint_id
+
+    def test_result_describes_the_checkpoint(self, ckpt_db):
+        result = ckpt_db.checkpoint(timeout_ms=30_000)
+        assert result.epoch >= 1
+        assert result.duration_ms >= 0
+        assert result.continuation_error is None
+
+    def test_stats_count_checkpoints(self, ckpt_db):
+        ckpt_db.checkpoint()
+        stats = ckpt_db.checkpoint_stats()
+        assert (stats.completed, stats.failed) == (1, 0)
+        assert stats.last_duration_ms is not None
 
 
 class TestCheckpointAfterClose:

@@ -1,36 +1,24 @@
-//! Catalog info classes: SourceInfo, SinkInfo, StreamInfo, QueryInfo.
+//! Classes describing catalog objects and connectors.
 
 use pyo3::prelude::*;
-use pyo3_arrow::PySchema;
+
+use crate::conversion::schema_to_pyarrow;
 
 /// Information about a registered source.
 #[pyclass(name = "SourceInfo", frozen)]
 pub struct PySourceInfo {
+    #[pyo3(get)]
     name: String,
     schema: arrow_schema::SchemaRef,
+    #[pyo3(get)]
     watermark_column: Option<String>,
 }
-
-unsafe impl Send for PySourceInfo {}
-unsafe impl Sync for PySourceInfo {}
 
 #[pymethods]
 impl PySourceInfo {
     #[getter]
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    #[getter]
     fn schema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let py_schema = PySchema::from(self.schema.clone());
-        let obj = py_schema.into_pyarrow(py)?;
-        Ok(obj.into_pyobject(py)?.into_any().unbind())
-    }
-
-    #[getter]
-    fn watermark_column(&self) -> Option<&str> {
-        self.watermark_column.as_deref()
+        schema_to_pyarrow(py, &self.schema)
     }
 
     fn __repr__(&self) -> String {
@@ -53,18 +41,13 @@ impl PySourceInfo {
 }
 
 /// Information about a registered sink.
-#[pyclass(name = "SinkInfo", frozen)]
+#[pyclass(name = "SinkInfo", frozen, get_all)]
 pub struct PySinkInfo {
     name: String,
 }
 
 #[pymethods]
 impl PySinkInfo {
-    #[getter]
-    fn name(&self) -> &str {
-        &self.name
-    }
-
     fn __repr__(&self) -> String {
         format!("SinkInfo(name='{}')", self.name)
     }
@@ -77,7 +60,7 @@ impl PySinkInfo {
 }
 
 /// Information about a registered stream.
-#[pyclass(name = "StreamInfo", frozen)]
+#[pyclass(name = "StreamInfo", frozen, get_all)]
 pub struct PyStreamInfo {
     name: String,
     sql: Option<String>,
@@ -85,16 +68,6 @@ pub struct PyStreamInfo {
 
 #[pymethods]
 impl PyStreamInfo {
-    #[getter]
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    #[getter]
-    fn sql(&self) -> Option<&str> {
-        self.sql.as_deref()
-    }
-
     fn __repr__(&self) -> String {
         format!("StreamInfo(name='{}')", self.name)
     }
@@ -110,7 +83,7 @@ impl PyStreamInfo {
 }
 
 /// Information about a registered query.
-#[pyclass(name = "QueryInfo", frozen)]
+#[pyclass(name = "QueryInfo", frozen, get_all)]
 pub struct PyQueryInfo {
     id: u64,
     sql: String,
@@ -119,21 +92,6 @@ pub struct PyQueryInfo {
 
 #[pymethods]
 impl PyQueryInfo {
-    #[getter]
-    fn id(&self) -> u64 {
-        self.id
-    }
-
-    #[getter]
-    fn sql(&self) -> &str {
-        &self.sql
-    }
-
-    #[getter]
-    fn active(&self) -> bool {
-        self.active
-    }
-
     fn __repr__(&self) -> String {
         format!("QueryInfo(id={}, active={})", self.id, self.active)
     }
@@ -145,6 +103,97 @@ impl PyQueryInfo {
             id: info.id,
             sql: info.sql,
             active: info.active,
+        }
+    }
+}
+
+/// Information about a materialized view.
+#[pyclass(name = "MaterializedViewInfo", frozen, get_all)]
+pub struct PyMaterializedViewInfo {
+    name: String,
+    sql: String,
+    /// The view's lifecycle state, such as `"Running"`.
+    state: String,
+}
+
+#[pymethods]
+impl PyMaterializedViewInfo {
+    fn __repr__(&self) -> String {
+        format!(
+            "MaterializedViewInfo(name='{}', state='{}')",
+            self.name, self.state
+        )
+    }
+}
+
+impl PyMaterializedViewInfo {
+    pub fn from_core(info: laminar_db::MaterializedViewInfo) -> Self {
+        Self {
+            name: info.name,
+            sql: info.sql,
+            state: info.state,
+        }
+    }
+}
+
+/// An option of a connector, set in the `WITH (...)` clause.
+#[pyclass(name = "ConnectorOption", frozen, get_all, skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyConnectorOption {
+    key: String,
+    description: String,
+    required: bool,
+    default: Option<String>,
+}
+
+#[pymethods]
+impl PyConnectorOption {
+    fn __repr__(&self) -> String {
+        format!(
+            "ConnectorOption(key='{}', required={})",
+            self.key,
+            if self.required { "True" } else { "False" }
+        )
+    }
+}
+
+/// A connector this build provides, as a source or as a sink.
+#[pyclass(name = "ConnectorInfo", frozen, get_all)]
+pub struct PyConnectorInfo {
+    name: String,
+    display_name: String,
+    version: String,
+    is_source: bool,
+    is_sink: bool,
+    options: Vec<PyConnectorOption>,
+}
+
+#[pymethods]
+impl PyConnectorInfo {
+    fn __repr__(&self) -> String {
+        let direction = if self.is_source { "source" } else { "sink" };
+        format!("ConnectorInfo(name='{}', {direction})", self.name)
+    }
+}
+
+impl PyConnectorInfo {
+    pub fn from_core(info: laminar_db::ConnectorInfo) -> Self {
+        Self {
+            name: info.name,
+            display_name: info.display_name,
+            version: info.version,
+            is_source: info.is_source,
+            is_sink: info.is_sink,
+            options: info
+                .config_keys
+                .into_iter()
+                .map(|option| PyConnectorOption {
+                    key: option.key,
+                    description: option.description,
+                    required: option.required,
+                    default: option.default,
+                })
+                .collect(),
         }
     }
 }

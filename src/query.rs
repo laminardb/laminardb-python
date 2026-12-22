@@ -3,12 +3,13 @@
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use pyo3::prelude::*;
-use pyo3_arrow::{PySchema, PyTable};
+use pyo3::types::{PyList, PyTuple};
+use pyo3_arrow::PyTable;
 
 use crate::conversion;
 
 /// The result of a SQL query.
-#[pyclass(name = "QueryResult", skip_from_py_object)]
+#[pyclass(name = "QueryResult", frozen, subclass, skip_from_py_object)]
 #[derive(Clone)]
 pub struct QueryResult {
     batches: Vec<RecordBatch>,
@@ -18,14 +19,11 @@ pub struct QueryResult {
     _subscription_lease: Option<laminar_db::subscription::SubscriptionFrameLease>,
 }
 
-unsafe impl Send for QueryResult {}
-unsafe impl Sync for QueryResult {}
-
 #[pymethods]
 impl QueryResult {
     /// Number of rows in the result.
     #[getter]
-    fn num_rows(&self) -> usize {
+    pub fn num_rows(&self) -> usize {
         self.batches.iter().map(|b| b.num_rows()).sum()
     }
 
@@ -38,9 +36,7 @@ impl QueryResult {
     /// The schema as a PyArrow Schema.
     #[getter]
     fn schema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let py_schema = PySchema::from(self.schema.clone());
-        let obj = py_schema.into_pyarrow(py)?;
-        Ok(obj.into_pyobject(py)?.into_any().unbind())
+        conversion::schema_to_pyarrow(py, &self.schema)
     }
 
     /// Number of batches in the result.
@@ -60,7 +56,7 @@ impl QueryResult {
     }
 
     /// Convert to a PyArrow Table.
-    fn to_arrow<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    pub fn to_arrow<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         conversion::batches_to_pyarrow(py, &self.batches, &self.schema)
     }
 
@@ -85,6 +81,7 @@ impl QueryResult {
     }
 
     /// Arrow PyCapsule C Stream interface for zero-copy export.
+    #[pyo3(signature = (requested_schema = None))]
     fn __arrow_c_stream__<'py>(
         &self,
         py: Python<'py>,
@@ -148,7 +145,7 @@ impl QueryResult {
     #[pyo3(signature = (size = 1))]
     fn fetchmany<'py>(&self, py: Python<'py>, size: usize) -> PyResult<Bound<'py, PyAny>> {
         if size == 0 {
-            return Ok(pyo3::types::PyList::empty(py).into_any());
+            return Ok(PyList::empty(py).into_any());
         }
         // Collect only `size` rows worth of sliced batches.
         let mut remaining = size;
@@ -216,18 +213,16 @@ impl QueryResult {
         py: Python<'py>,
         batches: &[RecordBatch],
     ) -> PyResult<Bound<'py, PyAny>> {
-        let table = conversion::batches_to_pyarrow(py, batches, &self.schema)?;
-        let pylist = table.call_method0("to_pylist")?;
-        let builtins = py.import("builtins")?;
-        let tuple_fn = builtins.getattr("tuple")?;
-        let rows = pyo3::types::PyList::empty(py);
-        for row in pylist.try_iter()? {
-            let row: Bound<'py, PyAny> = row?;
-            let values = row.call_method0("values")?;
-            let tup = tuple_fn.call1((values,))?;
-            rows.append(tup)?;
-        }
-        Ok(rows.into_any())
+        let columns = conversion::batches_to_pyarrow(py, batches, &self.schema)?
+            .getattr("columns")?
+            .try_iter()?
+            .map(|column| column?.call_method0("to_pylist"))
+            .collect::<PyResult<Vec<_>>>()?;
+        let rows = py
+            .import("builtins")?
+            .getattr("zip")?
+            .call1(PyTuple::new(py, columns)?)?;
+        py.get_type::<PyList>().call1((rows,))
     }
 
     /// Create from pre-collected batches and schema.
@@ -239,40 +234,10 @@ impl QueryResult {
         }
     }
 
-    /// Total row count across all batches.
-    pub fn row_count(&self) -> usize {
-        self.batches.iter().map(|b| b.num_rows()).sum()
-    }
-
-    /// Read-only access to the batches (for cloning in ExecuteResult).
-    pub fn batches_ref(&self) -> &[RecordBatch] {
-        &self.batches
-    }
-
-    /// Read-only access to the schema.
-    pub fn schema_ref(&self) -> &SchemaRef {
-        &self.schema
-    }
-
-    /// Create from a core query result.
-    pub fn from_core(result: laminar_db::api::QueryResult) -> Self {
-        let schema = result.schema();
-        let batches = result.into_batches();
-        Self {
-            batches,
-            schema,
-            _subscription_lease: None,
-        }
-    }
-
     /// Create from a single RecordBatch (used by stream iterator).
     pub fn from_batch(batch: RecordBatch) -> Self {
         let schema = batch.schema();
-        Self {
-            batches: vec![batch],
-            schema,
-            _subscription_lease: None,
-        }
+        Self::new(vec![batch], schema)
     }
 
     /// Create from a named-subscription batch and retain its shared-log lease.
@@ -280,11 +245,44 @@ impl QueryResult {
         batch: RecordBatch,
         lease: laminar_db::subscription::SubscriptionFrameLease,
     ) -> Self {
-        let schema = batch.schema();
         Self {
-            batches: vec![batch],
-            schema,
             _subscription_lease: Some(lease),
+            ..Self::from_batch(batch)
         }
+    }
+}
+
+/// A query over materialized views, read at one committed checkpoint.
+#[pyclass(name = "CommittedQueryResult", extends = QueryResult, frozen, get_all)]
+pub struct CommittedQueryResult {
+    /// Epoch of the checkpoint.
+    epoch: u64,
+    checkpoint_id: u64,
+    /// When the checkpoint was taken, in Unix milliseconds.
+    taken_at_ms: u64,
+}
+
+#[pymethods]
+impl CommittedQueryResult {
+    fn __repr__(slf: PyRef<'_, Self>) -> String {
+        let rows: &QueryResult = slf.as_super();
+        format!(
+            "CommittedQueryResult(rows={}, columns={}, epoch={})",
+            rows.num_rows(),
+            rows.num_columns(),
+            slf.epoch
+        )
+    }
+}
+
+impl CommittedQueryResult {
+    pub fn from_core(py: Python<'_>, query: laminar_db::CommittedQuery) -> PyResult<Py<Self>> {
+        let checkpoint = Self {
+            epoch: query.epoch,
+            checkpoint_id: query.checkpoint_id,
+            taken_at_ms: query.taken_at_ms,
+        };
+        let rows = QueryResult::new(query.batches, query.schema);
+        Py::new(py, (checkpoint, rows))
     }
 }

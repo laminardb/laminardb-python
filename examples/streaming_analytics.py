@@ -38,8 +38,8 @@ def on_change(event: ChangeEvent) -> None:
 
 
 # Start background subscription
-thread = mv.subscribe(handler=on_change)
-print(f"Subscription thread: {thread}")
+subscription = mv.subscribe(handler=on_change)
+print(f"Subscription: {subscription}")
 
 # ── Insert data in batches ──
 print("\nInserting sensor data...")
@@ -66,5 +66,6 @@ except Exception as e:
     print(f"(Query failed: {e})")
 
 # ── Clean up ──
+subscription.cancel()
 conn.close()
 print("\nDone!")

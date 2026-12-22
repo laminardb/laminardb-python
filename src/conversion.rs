@@ -16,45 +16,40 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use pyo3_arrow::{PyRecordBatch, PySchema, PyTable};
 
-use crate::error::IngestionError;
+use crate::error::{batch_schema_mismatch, ingestion_error, invalid_schema};
 
 // ---------------------------------------------------------------------------
 // Python → Arrow (input conversion)
 // ---------------------------------------------------------------------------
 
 /// Extract Arrow `RecordBatch`es from a Python object using the best available path.
-pub fn python_to_batches(
-    py: Python<'_>,
-    data: &Bound<'_, PyAny>,
-    schema: Option<&Schema>,
-) -> PyResult<Vec<RecordBatch>> {
+pub fn python_to_batches(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     // 1. Plain Python dicts and lists — check FIRST to avoid Arrow extraction
     //    intercepting native Python types (pyo3-arrow's extract can consume errors
     //    that prevent fallthrough to the dict/list handler).
     if data.cast::<PyDict>().is_ok() || data.cast::<PyList>().is_ok() {
-        return try_python_dicts(py, data)
-            .and_then(|batches| align_batches_to_schema(batches, schema));
+        return try_python_dicts(py, data);
     }
 
     // 2. Arrow PyCapsule interface (PyTable handles __arrow_c_stream__)
     if let Ok(table) = data.extract::<PyTable>() {
         let (batches, _schema) = table.into_inner();
-        return align_batches_to_schema(batches, schema);
+        return Ok(batches);
     }
 
     // 3. Try as single RecordBatch (__arrow_c_array__)
     if let Ok(batch) = data.extract::<PyRecordBatch>() {
-        return align_batches_to_schema(vec![batch.into_inner()], schema);
+        return Ok(vec![batch.into_inner()]);
     }
 
     // 4. Pandas DataFrame
     if let Ok(batches) = try_pandas(py, data) {
-        return align_batches_to_schema(batches, schema);
+        return Ok(batches);
     }
 
     // 5. Polars DataFrame
     if let Ok(batches) = try_polars(py, data) {
-        return align_batches_to_schema(batches, schema);
+        return Ok(batches);
     }
 
     Err(PyTypeError::new_err(
@@ -67,19 +62,15 @@ pub fn python_to_batches(
 /// producer-specific schema metadata. PyArrow and Polars may use a different
 /// string representation or timestamp precision than SQL declarations; those
 /// representation-only differences are normalized here.
-pub(crate) fn align_batches_to_schema(
+pub fn align_batches_to_schema(
     batches: Vec<RecordBatch>,
-    schema: Option<&Schema>,
+    schema: &SchemaRef,
 ) -> PyResult<Vec<RecordBatch>> {
-    let Some(schema) = schema else {
-        return Ok(batches);
-    };
-    let schema_ref = Arc::new(schema.clone());
     batches
         .into_iter()
         .map(|batch| {
             if batch.num_columns() != schema.fields().len() {
-                return Err(IngestionError::new_err(format!(
+                return Err(batch_schema_mismatch(format!(
                     "Schema mismatch: expected {} columns, got {}",
                     schema.fields().len(),
                     batch.num_columns()
@@ -92,7 +83,7 @@ pub(crate) fn align_batches_to_schema(
                 .iter()
                 .map(|field| {
                     let index = actual_schema.index_of(field.name()).map_err(|_| {
-                        IngestionError::new_err(format!(
+                        batch_schema_mismatch(format!(
                             "Schema mismatch: input is missing column '{}'",
                             field.name()
                         ))
@@ -102,7 +93,7 @@ pub(crate) fn align_batches_to_schema(
                         Ok(Arc::clone(column))
                     } else if representation_cast(column.data_type(), field.data_type()) {
                         arrow::compute::cast(column.as_ref(), field.data_type()).map_err(|error| {
-                            IngestionError::new_err(format!(
+                            ingestion_error(format!(
                                 "Cannot normalize input column '{}' from {} to {}: {error}",
                                 field.name(),
                                 column.data_type(),
@@ -110,7 +101,7 @@ pub(crate) fn align_batches_to_schema(
                             ))
                         })
                     } else {
-                        Err(IngestionError::new_err(format!(
+                        Err(batch_schema_mismatch(format!(
                             "Schema mismatch for input column '{}': expected {}, got {}",
                             field.name(),
                             field.data_type(),
@@ -120,8 +111,8 @@ pub(crate) fn align_batches_to_schema(
                 })
                 .collect::<PyResult<Vec<_>>>()?;
 
-            RecordBatch::try_new(Arc::clone(&schema_ref), columns).map_err(|error| {
-                IngestionError::new_err(format!("Invalid input batch for source schema: {error}"))
+            RecordBatch::try_new(Arc::clone(schema), columns).map_err(|error| {
+                ingestion_error(format!("Invalid input batch for source schema: {error}"))
             })
         })
         .collect()
@@ -253,72 +244,50 @@ fn list_of_dicts_to_batches(
 // JSON / CSV string → Arrow
 // ---------------------------------------------------------------------------
 
-/// Parse a JSON string into Arrow RecordBatches.
-///
-/// Accepts both NDJSON (one object per line) and JSON arrays (`[{...}, ...]`).
+/// Rows in one parsed batch. A source rejects a batch that is larger than its byte limit.
+const BATCH_ROWS: usize = 1024;
+
+/// Parse JSON rows: one object per line, or an array of objects.
 pub fn json_str_to_batches(json: &str) -> PyResult<Vec<RecordBatch>> {
-    let trimmed = json.trim();
-
-    // arrow_json expects NDJSON format. Convert JSON arrays if needed.
-    let owned_ndjson;
-    let input = if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        // Parse JSON array and re-serialize as NDJSON
-        let value: serde_json::Value = serde_json::from_str(trimmed)
-            .map_err(|e| IngestionError::new_err(format!("JSON parse error: {e}")))?;
-        match value {
-            serde_json::Value::Array(arr) => {
-                owned_ndjson = arr
-                    .into_iter()
-                    .map(|v| serde_json::to_string(&v).unwrap_or_default())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                owned_ndjson.as_str()
-            }
-            _ => trimmed,
-        }
+    let rows: Vec<serde_json::Value> = if json.trim_start().starts_with('[') {
+        serde_json::from_str(json)
     } else {
-        trimmed
-    };
-
-    // Infer schema from the JSON data
-    let cursor = std::io::Cursor::new(input.as_bytes());
-    let (inferred, _) = arrow_json::reader::infer_json_schema(cursor, None)
-        .map_err(|e| IngestionError::new_err(format!("JSON schema inference error: {e}")))?;
-    let schema = Arc::new(inferred);
-
-    let cursor = std::io::Cursor::new(input.as_bytes());
-    let reader = arrow_json::ReaderBuilder::new(schema)
-        .build(cursor)
-        .map_err(|e| IngestionError::new_err(format!("JSON parse error: {e}")))?;
-
-    let mut batches = Vec::new();
-    for batch in reader {
-        batches.push(batch.map_err(|e| IngestionError::new_err(format!("JSON read error: {e}")))?);
+        serde_json::Deserializer::from_str(json)
+            .into_iter()
+            .collect()
     }
-    Ok(batches)
+    .map_err(|e| ingestion_error(format!("JSON parse error: {e}")))?;
+
+    let schema = arrow_json::reader::infer_json_schema_from_iterator(rows.iter().map(Ok))
+        .map_err(|e| ingestion_error(format!("JSON schema inference error: {e}")))?;
+    let mut decoder = arrow_json::ReaderBuilder::new(Arc::new(schema))
+        .with_batch_size(BATCH_ROWS)
+        .build_decoder()
+        .map_err(|e| ingestion_error(format!("JSON parse error: {e}")))?;
+    rows.chunks(BATCH_ROWS)
+        .filter_map(|chunk| {
+            decoder
+                .serialize(chunk)
+                .and_then(|()| decoder.flush())
+                .transpose()
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|e| ingestion_error(format!("JSON read error: {e}")))
 }
 
-/// Parse a CSV string into Arrow RecordBatches.
+/// Parse CSV rows that follow a header line.
 pub fn csv_str_to_batches(csv: &str) -> PyResult<Vec<RecordBatch>> {
-    // Infer schema from CSV header + data
-    let cursor = std::io::Cursor::new(csv.as_bytes());
     let (schema, _) = arrow_csv::reader::Format::default()
         .with_header(true)
-        .infer_schema(cursor, None)
-        .map_err(|e| IngestionError::new_err(format!("CSV schema inference error: {e}")))?;
-    let schema = Arc::new(schema);
-
-    let cursor = std::io::Cursor::new(csv.as_bytes());
-    let reader = arrow_csv::ReaderBuilder::new(schema)
+        .infer_schema(csv.as_bytes(), None)
+        .map_err(|e| ingestion_error(format!("CSV schema inference error: {e}")))?;
+    arrow_csv::ReaderBuilder::new(Arc::new(schema))
         .with_header(true)
-        .build(cursor)
-        .map_err(|e| IngestionError::new_err(format!("CSV parse error: {e}")))?;
-
-    let mut batches = Vec::new();
-    for batch in reader {
-        batches.push(batch.map_err(|e| IngestionError::new_err(format!("CSV read error: {e}")))?);
-    }
-    Ok(batches)
+        .with_batch_size(BATCH_ROWS)
+        .build(csv.as_bytes())
+        .map_err(|e| ingestion_error(format!("CSV parse error: {e}")))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| ingestion_error(format!("CSV read error: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -386,10 +355,18 @@ pub fn batches_to_best_df<'py>(
 // Schema conversion
 // ---------------------------------------------------------------------------
 
+/// Convert an Arrow schema to a PyArrow Schema.
+pub fn schema_to_pyarrow(py: Python<'_>, schema: &SchemaRef) -> PyResult<Py<PyAny>> {
+    Ok(PySchema::from(Arc::clone(schema))
+        .into_pyarrow(py)?
+        .into_any()
+        .unbind())
+}
+
 /// Convert a Python schema specification to an Arrow Schema.
 ///
 /// Accepts: pyarrow.Schema or dict[str, str].
-pub fn python_to_schema(_py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Schema> {
+pub fn python_to_schema(obj: &Bound<'_, PyAny>) -> PyResult<Schema> {
     // Try PyArrow Schema via PyCapsule
     if let Ok(py_schema) = obj.extract::<PySchema>() {
         let schema_ref: SchemaRef = py_schema.into();
@@ -437,8 +414,6 @@ fn parse_type_string(s: &str) -> PyResult<arrow_schema::DataType> {
             arrow_schema::TimeUnit::Microsecond,
             None,
         )),
-        _ => Err(crate::error::SchemaError::new_err(format!(
-            "Unknown type: {s}"
-        ))),
+        _ => Err(invalid_schema(format!("Unknown type: {s}"))),
     }
 }

@@ -1,7 +1,7 @@
 """Tests for callback-based push subscriptions (CallbackSubscription)."""
 
+import queue
 import threading
-import time
 
 import pytest
 
@@ -20,6 +20,10 @@ def conn(tmp_path):
     c.start()
     yield c
     c.close()
+
+
+# A query that returns one row.
+ROWS = "SELECT * FROM (VALUES (1, 'hello')) AS events(id, msg)"
 
 
 class TestSubscribeCallback:
@@ -84,65 +88,33 @@ class TestSubscribeCallback:
         assert "finished" in r
 
     def test_callback_receives_data(self, conn):
-        received = threading.Event()
         results = []
-
-        def on_data(batch):
-            results.append(batch)
-            received.set()
-
-        handle = conn.subscribe_callback("SELECT * FROM events", on_data)
-        conn.insert("events", {"id": 1, "msg": "hello"})
-        got_data = received.wait(timeout=5.0)
-        handle.cancel()
+        handle = conn.subscribe_callback(ROWS, results.append)
         handle.wait()
-        if got_data:
-            assert len(results) > 0
-            assert results[0].num_rows > 0
-        else:
-            pytest.skip("data did not arrive within timeout")
+        assert [batch.fetchall() for batch in results] == [[(1, "hello")]]
 
     def test_on_error_called_when_callback_raises(self, conn):
         errors = []
-        error_event = threading.Event()
 
         def bad_callback(batch):
             raise ValueError("test error")
 
-        def on_error(msg):
-            errors.append(msg)
-            error_event.set()
-
-        handle = conn.subscribe_callback(
-            "SELECT * FROM events", bad_callback, on_error
-        )
-        conn.insert("events", {"id": 1, "msg": "hello"})
-        got_error = error_event.wait(timeout=5.0)
-        handle.cancel()
+        handle = conn.subscribe_callback(ROWS, bad_callback, errors.append)
         handle.wait()
-        if got_error:
-            assert len(errors) > 0
-            assert "test error" in errors[0]
+        assert len(errors) == 1
+        assert "test error" in errors[0]
 
     def test_stops_without_on_error_when_callback_raises(self, conn):
-        called = threading.Event()
+        called = []
 
         def bad_callback(batch):
-            called.set()
+            called.append(batch)
             raise ValueError("boom")
 
-        handle = conn.subscribe_callback(
-            "SELECT * FROM events", bad_callback
-        )
-        conn.insert("events", {"id": 1, "msg": "hello"})
-        got_data = called.wait(timeout=5.0)
-        # Cancel to ensure thread exits even if data never arrived
-        handle.cancel()
+        handle = conn.subscribe_callback(ROWS, bad_callback)
         handle.wait()
-        if got_data:
-            assert not handle.is_active
-        else:
-            pytest.skip("data did not arrive within timeout")
+        assert len(called) == 1
+        assert not handle.is_active
 
     def test_wait_releases_gil(self, conn):
         """Verify wait() doesn't deadlock when another thread needs the GIL."""
@@ -249,3 +221,15 @@ class TestSubscribeStreamCallback:
         handle.cancel()
         handle.wait()  # should return promptly
         assert not handle.is_active
+
+    def test_wait_inside_the_callback_raises(self, conn):
+        errors = queue.Queue()
+        handles = queue.Queue()
+        handle = conn.subscribe_stream_callback(
+            "filtered", lambda batch: handles.get(timeout=5).wait(), errors.put
+        )
+        handles.put(handle)
+        conn.insert("events", {"id": 1, "msg": "hello"})
+        assert "own callback" in errors.get(timeout=5)
+        handle.cancel()
+        handle.wait()

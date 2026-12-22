@@ -18,7 +18,6 @@ import laminardb
 from laminardb import ChangeEvent
 import time
 import random
-import threading
 from collections import deque
 
 def main():
@@ -178,6 +177,8 @@ def main():
         print(f"    {edge.from_node} --> {edge.to_node}")
 
     # Clean up
+    sub_big.cancel()
+    sub_all.cancel()
     db.close()
     print(f"\n[+] Done! Processed {total_trades:,} trades, {alert_count} big-trade alerts.")
 

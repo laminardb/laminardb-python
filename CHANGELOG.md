@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.46.1] - 2026-12-22
+
+Updates the LaminarDB core from 0.30.0 to 0.46.1.
+
+### Added
+
+- AI functions (`ai_sentiment()`, `ai_complete()`, `ai_embed()` and others) over the Anthropic API,
+  OpenAI-compatible APIs and local ONNX models: `LaminarConfig(ai=AiConfig(...))`.
+- `query_committed()` reads materialized views as of one committed checkpoint.
+- `migrate_topology()`, `declare_topology()` and `abandon_topology_migration()` change a checkpointed
+  pipeline and keep the state of what they leave alone.
+- `TopologyMigrationNotStartedError`, a `StreamError` with the `receipt` of a migration whose pipeline
+  did not start.
+- `stop()`, `last_fault` and `RestartPolicy`, which restarts a failed pipeline from its checkpoint.
+- `checkpoint_stats()`, `checkpoint(timeout_ms=...)`, and `epoch`, `duration_ms` and
+  `continuation_error` on `CheckpointResult`.
+- `filter`, `as_of_epoch` and `after_sequence` on `subscribe_stream*()`.
+- `materialized_view_info()` and `connectors()`; `pending`, `capacity` and `is_backpressured` on
+  `Writer`.
+- `LaminarConfig` options for manual checkpoints, checkpoint object stores, the delivery guarantee,
+  memory and row limits, event-time limits and connector variables.
+- RabbitMQ and IBM MQ connectors, and the opt-in Cargo features `iceberg-gcs`, `iceberg-azure`,
+  `kafka-zstd`, `fix` and `fpml`.
+
+### Changed
+
+- **Breaking:** the core cannot restore checkpoints taken by 0.30. Start with an empty checkpoint
+  directory.
+- **Breaking:** a reopened database continues from its checkpoint only with the definitions the
+  checkpoint was taken with. Change them with `declare_topology()` or `migrate_topology()`.
+- **Breaking:** a subscription to a materialized view delivers the view's current rows once, then
+  changes; it delivered all rows again on each update. Rows of an aggregating view carry `__weight`, and
+  `ChangeRow.op` is `"Delete"` for removed rows.
+- **Breaking:** the Kafka source options `include.metadata` and `include.headers` are now
+  `metadata.columns`, and Delta Lake rejects S3 DynamoDB locking options.
+- `query_stream()` on a materialized view returns the view's rows instead of re-running its SQL.
+- Errors keep their `code` everywhere, including for a closed connection or writer. A failed checkpoint
+  raises `CheckpointError`, and `close()` raises when the shutdown fails.
+- Calls from different threads on one connection run concurrently.
+- Arrow 59.3, `pyo3-arrow` 0.18.
+
+### Fixed
+
+- `cancel()` no longer blocks until the next batch arrives, and wakes a thread or task that waits.
+- Callback subscriptions no longer poll every millisecond, and `wait()` raises when called from the
+  subscription's own callback.
+- A cancelled `asyncio` read no longer loses the next batch.
+- A connection that is dropped without `close()` shuts its database down, once no writer or
+  named-stream subscription uses it. Its checkpoint directory stayed locked until the process exited.
+- `explain()` returns the plan's values, not only their names.
+- `QueryResult.__arrow_c_stream__()` can be called without a requested schema.
+- `fetchall()`, `fetchone()`, `fetchmany()` and iteration keep columns that share a name.
+- `schema()` reports why it failed instead of always "Table not found".
+- The documentation called `subscribe(sql)`, `subscribe_async(sql)` and `subscribe_callback(sql)`
+  continuous. They deliver the result of one query and end.
+- The source distribution contains the patched crates the build needs.
+
 ## [0.30.0] - 2026-08-27
 
 ### Added

@@ -161,8 +161,7 @@ class TestConnectionAliases:
         assert conn.materialized_views() == conn.list_streams()
 
     def test_explain(self, conn):
-        plan = conn.explain(SAMPLE_SQL)
-        assert isinstance(plan, str)
+        assert conn.explain(SAMPLE_SQL).startswith("plan_type: ")
 
     def test_stats(self, conn):
         conn.create_table(

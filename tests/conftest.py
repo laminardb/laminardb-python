@@ -81,3 +81,39 @@ async def async_db(tmp_path):
     )
     yield conn
     conn.close()
+
+
+POSITIONS = """
+    CREATE SOURCE trades (symbol VARCHAR, qty BIGINT);
+    CREATE MATERIALIZED VIEW positions AS
+        SELECT symbol, SUM(qty) AS qty FROM trades GROUP BY symbol;
+"""
+
+
+@pytest.fixture
+def open_checkpointed(tmp_path):
+    """Opens connections that share one checkpoint directory."""
+
+    def open_connection():
+        config = laminardb.LaminarConfig(storage_dir=str(tmp_path), manual_checkpoints=True)
+        return laminardb.open("positions", config=config)
+
+    return open_connection
+
+
+@pytest.fixture
+def positions_db(open_checkpointed):
+    """A running, checkpointed pipeline that sums trades into positions."""
+    with open_checkpointed() as conn:
+        conn.execute(POSITIONS)
+        conn.start()
+        yield conn
+
+
+def trade(conn, qty):
+    """Insert a trade and wait until the positions view holds it."""
+    with conn.subscribe_stream("positions") as changes:
+        while changes.try_next():  # the rows the view already holds
+            pass
+        conn.insert("trades", {"symbol": "A", "qty": qty})
+        assert changes.next_timeout(5000)

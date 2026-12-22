@@ -1,0 +1,7 @@
+name: Clone the LaminarDB core
+description: Clone the core release this package builds against into ./laminardb
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: git clone --depth 1 --branch v0.46.1 https://github.com/laminardb/laminardb.git laminardb
