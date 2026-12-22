@@ -29,13 +29,14 @@ ROWS = "SELECT * FROM (VALUES (1, 'hello')) AS events(id, msg)"
 class TestSubscribeCallback:
     """Tests for subscribe_callback (SQL query → callback)."""
 
-    def test_creates_active_handle(self, conn):
-        handle = conn.subscribe_callback(
-            "SELECT * FROM events", lambda batch: None
-        )
+    def test_active_until_the_last_callback_returns(self, conn):
+        release = threading.Event()
+        handle = conn.subscribe_callback(ROWS, lambda batch: release.wait(5))
         assert handle.is_active
-        handle.cancel()
+        assert repr(handle) == "CallbackSubscription(query, active)"
+        release.set()
         handle.wait()
+        assert not handle.is_active
 
     def test_cancel_sets_inactive(self, conn):
         handle = conn.subscribe_callback(
@@ -67,16 +68,6 @@ class TestSubscribeCallback:
         handle.cancel()
         handle.wait()
         handle.wait()  # second wait should be a no-op
-
-    def test_repr_shows_query_active(self, conn):
-        handle = conn.subscribe_callback(
-            "SELECT * FROM events", lambda batch: None
-        )
-        r = repr(handle)
-        assert "query" in r
-        assert "active" in r
-        handle.cancel()
-        handle.wait()
 
     def test_repr_shows_finished_after_cancel(self, conn):
         handle = conn.subscribe_callback(
@@ -174,45 +165,26 @@ class TestSubscribeStreamCallback:
         handle.wait()
 
     def test_callback_receives_stream_data(self, conn):
-        received = threading.Event()
-        results = []
-
-        def on_data(batch):
-            results.append(batch)
-            received.set()
-
-        handle = conn.subscribe_stream_callback("filtered", on_data)
+        batches = queue.Queue()
+        handle = conn.subscribe_stream_callback("filtered", batches.put)
         conn.insert("events", {"id": 1, "msg": "hello"})
-        got_data = received.wait(timeout=5.0)
+        assert batches.get(timeout=5).fetchall() == [(1, "hello")]
         handle.cancel()
         handle.wait()
-        if got_data:
-            assert len(results) > 0
-            assert results[0].num_rows > 0
-        else:
-            pytest.skip("data did not arrive within timeout")
 
     def test_on_error_with_stream_callback(self, conn):
-        errors = []
-        error_event = threading.Event()
+        errors = queue.Queue()
 
         def bad_callback(batch):
             raise RuntimeError("stream error")
 
-        def on_error(msg):
-            errors.append(msg)
-            error_event.set()
-
         handle = conn.subscribe_stream_callback(
-            "filtered", bad_callback, on_error
+            "filtered", bad_callback, errors.put
         )
         conn.insert("events", {"id": 1, "msg": "hello"})
-        got_error = error_event.wait(timeout=5.0)
+        assert "stream error" in errors.get(timeout=5)
         handle.cancel()
         handle.wait()
-        if got_error:
-            assert len(errors) > 0
-            assert "stream error" in errors[0]
 
     def test_wait_after_cancel(self, conn):
         handle = conn.subscribe_stream_callback(
