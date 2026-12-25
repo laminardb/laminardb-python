@@ -121,6 +121,7 @@ Every binding capability and the test that covers it.
 | `checkpoint()` | Done | `connection.rs` | `conn.checkpoint()` | `test_checkpoint.py` |
 | `checkpoint_stats()` | Done | `checkpoint.rs` | `conn.checkpoint_stats()` | `test_checkpoint.py` |
 | Topology migration | Done | `topology.rs` | `migrate_topology()`, `declare_topology()`, `abandon_topology_migration()` | `test_topology_migration.py` |
+| Process functions | Done | `connection.rs`, `process_function.rs` | `register_process_function()` | `test_process_function.py` |
 | `cancel_query(id)` | Done | `connection.rs` | `conn.cancel_query(id)` | `test_shutdown.py` |
 | `is_checkpoint_enabled` | Done | `connection.rs` | property | `test_connection.py` |
 | `pipeline_state` | Done | `connection.rs` | property | `test_metrics.py` |

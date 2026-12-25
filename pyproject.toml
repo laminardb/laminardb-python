@@ -36,6 +36,8 @@ Issues = "https://github.com/laminardb/laminardb-python/issues"
 pandas = ["pandas>=2.0", "pyarrow>=14.0"]
 polars = ["polars>=0.20"]
 pyarrow = ["pyarrow>=14.0"]
+# The minor version of the core release in .github/actions/clone-core, here and in dev.
+process = ["laminardb-process~=0.46.1"]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=1.0",
@@ -44,6 +46,7 @@ dev = [
     "pandas>=2.0",
     "polars>=0.20",
     "mypy>=1.10",
+    "laminardb-process~=0.46.1",
 ]
 
 [tool.maturin]

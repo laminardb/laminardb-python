@@ -670,6 +670,37 @@ class Connection:
         """List all sinks in the database."""
         ...
 
+    def register_process_function(
+        self,
+        handler_file: str | PathLike[str],
+        *,
+        source: str,
+        output: str,
+        manifest: str | PathLike[str] | None = None,
+        python: str | PathLike[str] | None = None,
+        python_paths: Sequence[str | PathLike[str]] = (),
+        max_in_flight: int = 2,
+        timeout_ms: int = 15_000,
+    ) -> None:
+        """Run a Python process function over ``source`` and publish its output as the stream ``output``.
+
+        Call it after creating the source and before ``start()``.
+
+        Args:
+            handler_file: The file that ``laminardb-process build`` wrote the manifest of.
+            manifest: Default for ``handler.py``: ``handler.manifest.json`` beside it.
+            python: The interpreter that runs the worker. It needs the package ``laminardb-process``.
+                Default: this interpreter.
+            python_paths: More directories that the handler imports from.
+            max_in_flight: Calls that the worker takes at once, 1 to 32.
+            timeout_ms: The longest that a call may take, at most 30000. It includes the time to
+                replace a lost worker.
+
+        A lost worker is replaced at most five times in a minute. After that the pipeline fails, and
+        closing the connection raises the reason. The connection stops the worker when it closes.
+        """
+        ...
+
     def start(self) -> None:
         """Start the streaming pipeline."""
         ...

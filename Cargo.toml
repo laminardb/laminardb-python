@@ -42,6 +42,7 @@ laminar-db = { path = "laminardb/crates/laminar-db", package = "laminar-db", def
     "nats",
     "rabbitmq",
     "ibmmq",
+    "process-remote",
 ] }
 laminar-core = { path = "laminardb/crates/laminar-core", package = "laminar-core" }
 

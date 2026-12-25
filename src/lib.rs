@@ -11,6 +11,7 @@ mod conversion;
 mod error;
 mod execute;
 mod metrics;
+mod process_function;
 mod query;
 mod reader;
 mod stream_subscription;

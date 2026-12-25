@@ -73,6 +73,7 @@
 | `ai.rs` | `AiConfig`, `AiModel`, `AiProvider`: the models behind the `ai_*` SQL functions |
 | `checkpoint.rs` | `CheckpointResult`, `CheckpointStats` |
 | `topology.rs` | Topology migration receipts and declarations |
+| `process_function.rs` | Start and stop of the Python workers of process functions |
 | `catalog.rs` | Source, sink, stream, view, query and connector info types |
 | `metrics.rs` | `PipelineMetrics`, `PipelineTopology`, per-source/stream metrics |
 
@@ -105,7 +106,7 @@ Python Object (PyArrow Table, Pandas DF, Polars DF, dicts)
 ## Thread Safety Model
 
 - All `#[pyclass]` types are `Send + Sync` for free-threaded Python (3.13t/3.14t)
-- `Connection` holds `Mutex<Option<Arc<LaminarDB>>>` and clones the `Arc` out before each call, so calls run concurrently and `close()` never waits for one
+- `Connection` holds the `Arc<LaminarDB>` and the workers of its process functions in one `Mutex<Option<...>>`, and clones the `Arc` out before each call, so calls run concurrently and `close()` never waits for one
 - Subscriptions share one `Reader`: an async mutex admits one read at a time, and a cancellation token ends the read in progress
 - Every blocking core call goes through `block_on()`, which detaches from the interpreter; calls that do not wait use `py.detach()`
 - Named-stream batches retain the core subscription lease for the lifetime of the Python result

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `register_process_function()` runs a Python function with state and event-time timers for each key.
+  Write the function with the package `laminardb-process`, which `pip install laminardb[process]` adds.
+
 ## [0.46.1] - 2026-12-22
 
 Updates the LaminarDB core from 0.30.0 to 0.46.1.
