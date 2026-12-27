@@ -2,7 +2,7 @@
 
 Single source-of-truth mapping every Rust feature to its Python binding status.
 
-**Current version**: 0.46.1
+**Current version**: 0.47.0
 
 ---
 
@@ -121,6 +121,7 @@ Single source-of-truth mapping every Rust feature to its Python binding status.
 | Trigger checkpoint | `conn.checkpoint(timeout_ms=)` | Implemented |
 | Checkpoint statistics | `conn.checkpoint_stats()` | Implemented |
 | Topology migration | `conn.migrate_topology()` / `declare_topology()` / `abandon_topology_migration()` | Implemented |
+| Python process functions | `conn.register_process_function()` | Implemented |
 | Pipeline state | `conn.pipeline_state` | Implemented |
 | Pipeline watermark | `conn.pipeline_watermark` | Implemented |
 | Total events | `conn.total_events_processed` | Implemented |

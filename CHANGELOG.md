@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-12-27
+
+Updates the LaminarDB core from 0.46.1 to 0.47.0.
+
+### Added
+
+- `register_process_function()` runs a Python function with state and event-time timers for each key.
+  Write the function with the package `laminardb-process`, which `pip install laminardb[process]` adds.
+- MongoDB CDC reads sharded clusters exactly-once from MongoDB 8.0, and copies a sharded collection
+  first with `snapshot.mode=initial`.
+- MongoDB CDC runs exactly-once with `change.time.idle.advance` and `event.time.idle.column`.
+
+### Changed
+
+- The files source reads files that are ready at the same time in path order. The order was random.
+- MongoDB CDC stops when its collection is resharded, unsharded or moved.
+
+### Fixed
+
+- A window could stay open after its source went quiet.
+- On Windows, a pipeline stopped when another program had one of its checkpoint files open for a moment.
+
 ## [0.46.1] - 2026-12-22
 
 Updates the LaminarDB core from 0.30.0 to 0.46.1.
@@ -181,7 +203,9 @@ Updates the LaminarDB core from 0.30.0 to 0.46.1.
 - macOS x86_64, aarch64 (Apple Silicon)
 - Windows x86_64
 
-[Unreleased]: https://github.com/laminardb/laminardb-python/compare/v0.30.0...HEAD
+[Unreleased]: https://github.com/laminardb/laminardb-python/compare/v0.47.0...HEAD
+[0.47.0]: https://github.com/laminardb/laminardb-python/compare/v0.46.1...v0.47.0
+[0.46.1]: https://github.com/laminardb/laminardb-python/compare/v0.30.0...v0.46.1
 [0.30.0]: https://github.com/laminardb/laminardb-python/compare/v0.18.13...v0.30.0
 [0.15.0]: https://github.com/laminardb/laminardb-python/compare/v0.1.0...v0.15.0
 [0.1.0]: https://github.com/laminardb/laminardb-python/releases/tag/v0.1.0

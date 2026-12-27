@@ -1,6 +1,6 @@
 [package]
 name = "laminardb"
-version = "0.46.1"
+version = "0.47.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -42,6 +42,7 @@ laminar-db = { path = "laminardb/crates/laminar-db", package = "laminar-db", def
     "nats",
     "rabbitmq",
     "ibmmq",
+    "process-remote",
 ] }
 laminar-core = { path = "laminardb/crates/laminar-core", package = "laminar-core" }
 

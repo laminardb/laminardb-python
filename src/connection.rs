@@ -4,10 +4,13 @@
 //! under its lock and releases the lock before the call, so calls from different threads run
 //! concurrently.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use laminar_db::api::ApiError;
+use laminar_db::process_function::remote::{LocalPythonWorker, LocalPythonWorkerConfig};
 use laminar_db::subscription::SubscribeStart;
 use laminar_db::{
     CommittedRead, DbError, ExecuteResult as CoreExecuteResult, LaminarDB, UntypedSourceHandle,
@@ -29,6 +32,7 @@ use crate::conversion;
 use crate::error::{IntoPyResult, connection_closed, invalid_schema, query_error};
 use crate::execute::ExecuteResult;
 use crate::metrics::{PyPipelineMetrics, PyPipelineTopology, PySourceMetrics, PyStreamMetrics};
+use crate::process_function;
 use crate::query::{CommittedQueryResult, QueryResult};
 use crate::reader::RunningQuery;
 use crate::stream_subscription::{AsyncStreamSubscription, StreamReader, StreamSubscription};
@@ -45,7 +49,19 @@ use crate::writer::{Writer, push_batches};
 #[pyclass(name = "Connection", frozen)]
 pub struct PyConnection {
     /// `None` once the connection is closed.
-    db: Mutex<Option<Arc<LaminarDB>>>,
+    database: Mutex<Option<OpenDatabase>>,
+}
+
+/// A database and the Python workers that its process functions call.
+struct OpenDatabase {
+    db: Arc<LaminarDB>,
+    process_workers: Vec<LocalPythonWorker>,
+}
+
+impl OpenDatabase {
+    async fn shutdown(self) -> Result<(), DbError> {
+        process_function::shut_down(&self.db, self.process_workers).await
+    }
 }
 
 #[pymethods]
@@ -418,6 +434,55 @@ impl PyConnection {
         })
     }
 
+    // ── Process functions ──
+
+    /// Run a Python process function over `source` and publish its output as the stream `output`.
+    ///
+    /// Call it after creating the source and before `start()`. `laminardb-process build` writes the
+    /// manifest of `handler_file`. For `handler.py` it is `handler.manifest.json` unless `manifest`
+    /// is given. `python` runs the worker and needs the package `laminardb-process`; by default it is
+    /// this interpreter. `timeout_ms` is the longest that a call may take, at most 30000. It includes
+    /// the time to replace a lost worker.
+    ///
+    /// A lost worker is replaced at most five times in a minute. After that the pipeline fails, and
+    /// closing the connection raises the reason. The connection stops the worker when it closes.
+    #[pyo3(signature = (handler_file, *, source, output, manifest=None, python=None, python_paths=Vec::new(), max_in_flight=2, timeout_ms=15_000))]
+    #[allow(clippy::too_many_arguments)]
+    fn register_process_function(
+        &self,
+        py: Python<'_>,
+        handler_file: PathBuf,
+        source: &str,
+        output: &str,
+        manifest: Option<PathBuf>,
+        python: Option<PathBuf>,
+        python_paths: Vec<PathBuf>,
+        max_in_flight: usize,
+        timeout_ms: u64,
+    ) -> PyResult<()> {
+        let db = self.db()?;
+        let config = LocalPythonWorkerConfig {
+            python: match python {
+                Some(python) => python,
+                None => py.import("sys")?.getattr("executable")?.extract()?,
+            },
+            manifest: manifest.unwrap_or_else(|| handler_file.with_extension("manifest.json")),
+            handler_file,
+            python_paths,
+            max_in_flight,
+            timeout: Duration::from_millis(timeout_ms),
+        };
+        let worker = block_on(
+            py,
+            process_function::start_worker(&db, source, output, config),
+        )
+        .into_pyresult()?;
+        let mut database = self.database.lock();
+        let database = database.as_mut().ok_or_else(connection_closed)?;
+        database.process_workers.push(worker);
+        Ok(())
+    }
+
     // ── Pipeline lifecycle ──
 
     /// Start the streaming pipeline.
@@ -434,22 +499,29 @@ impl PyConnection {
 
     /// Drain in-flight events and stop the pipeline for good.
     fn shutdown(&self, py: Python<'_>) -> PyResult<()> {
-        let db = self.db()?;
-        block_on(py, db.shutdown()).into_pyresult()
+        let (db, process_workers) = {
+            let mut database = self.database.lock();
+            let database = database.as_mut().ok_or_else(connection_closed)?;
+            (
+                Arc::clone(&database.db),
+                std::mem::take(&mut database.process_workers),
+            )
+        };
+        block_on(py, process_function::shut_down(&db, process_workers)).into_pyresult()
     }
 
     /// Shut the pipeline down and close the connection. Safe to call more than once.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
-        let Some(db) = self.db.lock().take() else {
+        let Some(database) = self.database.lock().take() else {
             return Ok(());
         };
-        block_on(py, async move { db.shutdown().await }).into_pyresult()
+        block_on(py, database.shutdown()).into_pyresult()
     }
 
     /// Whether the connection is closed.
     #[getter]
     fn is_closed(&self) -> bool {
-        self.db.lock().is_none()
+        self.database.lock().is_none()
     }
 
     /// Why the pipeline last faulted; `None` after a clean start.
@@ -466,10 +538,7 @@ impl PyConnection {
         let db = self.db()?;
         let checkpoint = block_on(py, async {
             match timeout_ms {
-                Some(ms) => {
-                    db.checkpoint_with_timeout(std::time::Duration::from_millis(ms))
-                        .await
-                }
+                Some(ms) => db.checkpoint_with_timeout(Duration::from_millis(ms)).await,
                 None => db.checkpoint().await,
             }
         });
@@ -656,10 +725,10 @@ impl PyConnection {
         _exc_val: &Bound<'py, PyAny>,
         _exc_tb: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let db = self.db.lock().take();
+        let database = self.database.lock().take();
         future_into_py(py, async move {
-            if let Some(db) = db {
-                db.shutdown().await.into_pyresult()?;
+            if let Some(database) = database {
+                database.shutdown().await.into_pyresult()?;
             }
             Ok(false)
         })
@@ -670,11 +739,11 @@ impl Drop for PyConnection {
     /// Shut down a connection that was never closed. Without this the core keeps the checkpoint
     /// directory locked until the process exits.
     fn drop(&mut self) {
-        let Some(db) = self.db.get_mut().take() else {
+        let Some(database) = self.database.get_mut().take() else {
             return;
         };
         Python::try_attach(|py| {
-            if let Err(error) = block_on(py, db.shutdown()).into_pyresult() {
+            if let Err(error) = block_on(py, database.shutdown()).into_pyresult() {
                 error.write_unraisable(py, None);
             }
         });
@@ -692,12 +761,17 @@ impl PyConnection {
             db.enable_supervision();
         }
         Ok(Self {
-            db: Mutex::new(Some(db)),
+            database: Mutex::new(Some(OpenDatabase {
+                db,
+                process_workers: Vec::new(),
+            })),
         })
     }
 
     fn db(&self) -> PyResult<Arc<LaminarDB>> {
-        self.db.lock().clone().ok_or_else(connection_closed)
+        let database = self.database.lock();
+        let database = database.as_ref().ok_or_else(connection_closed)?;
+        Ok(Arc::clone(&database.db))
     }
 
     /// Run a core call that does not wait.
