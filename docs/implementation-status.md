@@ -2,7 +2,7 @@
 
 Single source-of-truth mapping every Rust feature to its Python binding status.
 
-**Current version**: 0.46.1
+**Current version**: 0.47.0
 
 ---
 

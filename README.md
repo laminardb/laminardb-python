@@ -172,7 +172,7 @@ conn.execute("CREATE STREAM summaries AS SELECT id, score, ai_summarize(text) AS
 
 - A stream can call one AI function, as a top-level column of its `SELECT`. The result is `NULL` when the
   call fails; `SELECT * FROM laminar.ai_calls` shows each call and `laminar.models` the configured models.
-- Give each task you use a model in `defaults`. LaminarDB 0.46.1 rejects named arguments such as
+- Give each task you use a model in `defaults`. LaminarDB 0.47.0 rejects named arguments such as
   `model => 'writer'` in `CREATE STREAM`, so `ai_classify` works with local models only: a remote one
   needs `labels => ...`.
 - `AiProvider.openai(key, base_url=...)` reaches any server that speaks the OpenAI API.
@@ -407,7 +407,7 @@ handle = mv.subscribe(handler=lambda e: [print(r["device"]) for r in e])
 ```bash
 git clone https://github.com/laminardb/laminardb-python.git
 cd laminardb-python
-git clone --branch v0.46.1 https://github.com/laminardb/laminardb.git  # inside this repository
+git clone --branch v0.47.0 https://github.com/laminardb/laminardb.git  # inside this repository
 python -m venv .venv && source .venv/bin/activate  # .venv\Scripts\activate on Windows
 pip install maturin && maturin develop --extras dev
 ```
